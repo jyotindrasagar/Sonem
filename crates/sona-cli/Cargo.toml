@@ -1,0 +1,13 @@
+[package]
+name = "sona-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "sona"
+path = "src/main.rs"
+
+[dependencies]
+sona-core = { path = "../sona-core" }
+anyhow.workspace = true
+serde_json.workspace = true

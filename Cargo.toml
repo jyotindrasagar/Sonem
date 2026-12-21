@@ -1,0 +1,32 @@
+[workspace]
+resolver = "2"
+members = ["crates/sona-core", "crates/sona-cli", "crates/sona-app"]
+
+[workspace.package]
+version = "2.0.0"
+edition = "2021"
+
+
+[workspace.dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+symphonia = { version = "0.5.4", features = ["all"] }
+rustfft = "6"
+rayon = "1"
+walkdir = "2"
+ureq = { version = "2", default-features = false, features = ["json"] }
+crossbeam-channel = "0.5"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+debug = false
+
+# Analysis is DSP-heavy: keep dependencies optimised even in dev builds.
+[profile.dev.package."*"]
+opt-level = 3
+[profile.dev]
+opt-level = 1
