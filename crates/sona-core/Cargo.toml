@@ -13,3 +13,4 @@ rustfft.workspace = true
 rayon.workspace = true
 walkdir.workspace = true
 ureq.workspace = true
+sha2.workspace = true

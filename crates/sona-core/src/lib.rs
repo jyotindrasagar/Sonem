@@ -12,6 +12,7 @@ pub mod music;
 pub mod query;
 pub mod similar;
 pub mod taxonomy;
+pub mod update;
 
 pub use db::Db;
 

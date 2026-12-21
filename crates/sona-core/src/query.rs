@@ -373,3 +373,71 @@ mod tests {
         assert!(f.fts().unwrap().contains("rustl"));
     }
 }
+
+/// One folder in a library's tree. `sounds` counts the whole subtree,
+/// `files` only this folder; `children` are its direct subfolders.
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct FolderNode {
+    pub lib: String,
+    pub name: String,
+    pub path: String,
+    pub sounds: i64,
+    pub files: i64,
+    pub children: Vec<FolderNode>,
+}
+
+impl FolderNode {
+    pub fn find(&self, path: &str) -> Option<&FolderNode> {
+        if self.path.eq_ignore_ascii_case(path) {
+            return Some(self);
+        }
+        self.children.iter().find_map(|c| c.find(path))
+    }
+}
+
+/// Folder tree per library for the sounds matching `f` (the folder filter
+/// itself is ignored so the whole tree stays navigable).
+pub fn folder_tree(db: &Db, f: &Filter) -> Result<Vec<FolderNode>> {
+    // Keep every library and folder visible so the tree stays navigable.
+    let mut g = f.clone();
+    g.libs.clear();
+    g.folder = None;
+    let (w, p, _) = g.sql("");
+    let sql = format!(
+        "SELECT l.name, s.folder, COUNT(*) FROM sounds s JOIN libraries l ON l.id=s.lib_id
+         WHERE {w} GROUP BY l.id, s.folder ORDER BY l.name, s.folder"
+    );
+    let mut st = db.conn.prepare_cached(&sql)?;
+    let rows: Vec<(String, String, i64)> = st
+        .query_map(rusqlite::params_from_iter(p.iter()), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut libs: Vec<FolderNode> = vec![];
+    for (lib, folder, n) in rows {
+        if libs.last().map_or(true, |l| l.lib != lib) {
+            libs.push(FolderNode { lib: lib.clone(), name: lib.clone(), ..Default::default() });
+        }
+        let root = libs.last_mut().unwrap();
+        root.sounds += n;
+        let mut node = root;
+        let mut path = String::new();
+        for seg in folder.split('/').filter(|s| !s.is_empty()) {
+            path = if path.is_empty() { seg.to_string() } else { format!("{path}/{seg}") };
+            let i = match node.children.iter().position(|c| c.name == seg) {
+                Some(i) => i,
+                None => {
+                    node.children.push(FolderNode { lib: lib.clone(), name: seg.to_string(), path: path.clone(), ..Default::default() });
+                    node.children.len() - 1
+                }
+            };
+            node = &mut node.children[i];
+            node.sounds += n;
+        }
+        node.files += n;
+    }
+    fn sort(n: &mut FolderNode) {
+        n.children.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        n.children.iter_mut().for_each(sort);
+    }
+    libs.iter_mut().for_each(sort);
+    Ok(libs)
+}

@@ -89,6 +89,17 @@ struct App {
     ctl: mpsc::Receiver<control::Cmd>,
     waiting: Vec<(u64, mpsc::Sender<String>)>,
     pending_select: Option<(i64, bool)>,
+    upd: Arc<std::sync::Mutex<Upd>>,
+}
+
+#[derive(Clone, PartialEq)]
+enum Upd {
+    Idle,
+    Checking,
+    Downloading(String),
+    Ready(String),
+    Failed(String),
+    Latest,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -99,12 +110,51 @@ fn sort_key(s: Sort) -> SortKey {
 }
 
 impl App {
+    /// Check GitHub for a newer release and download it in the background.
+    /// It is installed when the user clicks Restart, or when Sona closes.
+    fn check_update(&self, ctx: &egui::Context) {
+        use sona_core::update;
+        if matches!(*self.upd.lock().unwrap(), Upd::Checking | Upd::Downloading(_) | Upd::Ready(_)) {
+            return;
+        }
+        if let Some(v) = update::staged_version() {
+            *self.upd.lock().unwrap() = Upd::Ready(v);
+            return;
+        }
+        let st = self.upd.clone();
+        let ctx = ctx.clone();
+        *st.lock().unwrap() = Upd::Checking;
+        std::thread::spawn(move || {
+            let r = (|| -> anyhow::Result<Upd> {
+                let Some(rel) = update::check()? else { return Ok(Upd::Latest) };
+                *st.lock().unwrap() = Upd::Downloading(rel.version.clone());
+                ctx.request_repaint();
+                update::stage(&rel, |_| {})?;
+                Ok(Upd::Ready(rel.version))
+            })();
+            *st.lock().unwrap() = r.unwrap_or_else(|e| Upd::Failed(format!("{e:#}")));
+            ctx.request_repaint();
+        });
+    }
+
+    fn restart_into_update(&self, ctx: &egui::Context) {
+        use sona_core::update;
+        match update::apply() {
+            Ok(_) => {
+                let _ = update::relaunch("Sona2.exe");
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Err(e) => *self.upd.lock().unwrap() = Upd::Failed(format!("{e:#}")),
+        }
+    }
+
     fn new(cc: &eframe::CreationContext) -> Self {
+        sona_core::update::cleanup();
         style(&cc.egui_ctx);
         let (tx, rx) = worker::spawn(cc.egui_ctx.clone());
         let (wave_tx, wave_rx) = mpsc::channel();
         let ai_models = enrich::models(enrich::DEFAULT_URL).unwrap_or_default();
-        Self {
+        let app = Self {
             tx,
             rx,
             gen: 0,
@@ -112,7 +162,7 @@ impl App {
             facets: Facets::default(),
             sort: Sort::Relevance,
             sent: None,
-            data: Resp { gen: 0, rows: vec![], total: 0, facets: vec![], libs: vec![], title: None },
+            data: Resp { gen: 0, rows: vec![], total: 0, facets: vec![], libs: vec![], title: None, tree: vec![] },
             sel: None,
             scroll_to: None,
             player: Player::new(),
@@ -132,7 +182,12 @@ impl App {
             ctl: control::spawn(cc.egui_ctx.clone()),
             waiting: vec![],
             pending_select: None,
+            upd: Arc::new(std::sync::Mutex::new(Upd::Idle)),
+        };
+        if std::env::var("SONA_NO_UPDATE").is_err() {
+            app.check_update(&cc.egui_ctx);
         }
+        app
     }
 
     fn filter(&self) -> Filter {
@@ -332,6 +387,15 @@ impl App {
                 }
             }
             "index" => { self.start_index(ctx); reply = Some("indexing started".into()); }
+            "version" => reply = Some(format!("Sona {}", sona_core::update::CURRENT)),
+            "update" => {
+                let st = self.upd.lock().unwrap().clone();
+                match st {
+                    Upd::Ready(v) if arg == "now" => { reply = Some(format!("installing {v} and restarting")); self.restart_into_update(ctx); }
+                    Upd::Ready(v) => reply = Some(format!("update {v} downloaded; `sona app update now` installs and restarts")),
+                    _ => { self.check_update(ctx); reply = Some("checking GitHub for updates".into()); }
+                }
+            }
             "add" => { self.add_folders(vec![PathBuf::from(&arg)], ctx); reply = Some(format!("added {arg}; indexing")); }
             other => reply = Some(format!("error: unknown command '{other}'\n{}", control::HELP)),
         }
@@ -441,7 +505,50 @@ fn facet_list(ui: &mut egui::Ui, title: &str, values: &[(String, i64)], selected
     changed
 }
 
+/// One collapsible folder row: "Name  sounds · N folders".
+fn folder_node(ui: &mut egui::Ui, n: &sona_core::query::FolderNode, fc: &mut Facets, is_lib: bool) {
+    let sel = !is_lib && fc.folder.as_deref() == Some(n.path.as_str()) && fc.lib.contains(&n.lib);
+    let label = if n.children.is_empty() {
+        format!("{}  {}", n.name, n.sounds)
+    } else {
+        format!("{}  {} · {} folders", n.name, n.sounds, n.children.len())
+    };
+    let mut pick = |fc: &mut Facets| {
+        fc.lib = std::iter::once(n.lib.clone()).collect();
+        fc.folder = if is_lib { None } else { Some(n.path.clone()) };
+    };
+    if n.children.is_empty() {
+        ui.horizontal(|ui| {
+            ui.add_space(18.0);
+            if ui.selectable_label(sel, label).clicked() {
+                pick(fc);
+            }
+        });
+        return;
+    }
+    let id = ui.make_persistent_id(("folder", &n.lib, &n.path));
+    egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false)
+        .show_header(ui, |ui| {
+            if ui.selectable_label(sel, label).clicked() {
+                pick(fc);
+            }
+        })
+        .body(|ui| {
+            // Only built while open, so huge trees cost nothing when collapsed.
+            for c in &n.children {
+                folder_node(ui, c, fc, false);
+            }
+        });
+}
+
 impl eframe::App for App {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // A downloaded update is installed when Sona closes; next launch runs it.
+        if matches!(*self.upd.lock().unwrap(), Upd::Ready(_)) {
+            let _ = sona_core::update::apply();
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         // ---- incoming results ----------------------------------------------------
         while let Ok(r) = self.rx.try_recv() {
@@ -528,7 +635,26 @@ impl eframe::App for App {
         // ---- top bar ---------------------------------------------------------------
         egui::TopBottomPanel::top("top").frame(egui::Frame::none().fill(BG).inner_margin(egui::Margin::symmetric(10.0, 7.0))).show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Sona").color(MINT).strong().size(16.0));
+                ui.label(RichText::new("Sona").color(MINT).strong().size(16.0))
+                    .on_hover_text(format!("Sona {}", sona_core::update::CURRENT));
+                let upd = self.upd.lock().unwrap().clone();
+                match upd {
+                    Upd::Ready(v) => {
+                        if ui.add(egui::Button::new(RichText::new(format!("Update to {v} · Restart")).color(BG)).fill(MINT)).clicked() {
+                            self.restart_into_update(ctx);
+                        }
+                    }
+                    Upd::Downloading(v) => {
+                        ui.label(RichText::new(format!("Downloading {v}…")).small().color(DIM));
+                    }
+                    Upd::Failed(e) => {
+                        if ui.small_button("Update failed · retry").on_hover_text(e).clicked() {
+                            *self.upd.lock().unwrap() = Upd::Idle;
+                            self.check_update(ctx);
+                        }
+                    }
+                    _ => {}
+                }
                 let w = (ui.available_width() - 470.0).max(200.0);
                 let r = ui.add(
                     egui::TextEdit::singleline(&mut self.text)
@@ -700,29 +826,16 @@ impl eframe::App for App {
                         ui.label(RichText::new("Pitched SFX by note: type key:F# in search").small().color(DIM));
                     });
                 }
-                // Folder browser: folders of the matching sounds, deepest first by count.
-                let folders = get("folder");
-                if !folders.is_empty() || fc.folder.is_some() {
-                    egui::CollapsingHeader::new(RichText::new("FOLDERS").color(DIM).small().strong()).default_open(false).show(ui, |ui| {
-                        if let Some(cur) = fc.folder.clone() {
-                            ui.horizontal_wrapped(|ui| {
-                                if ui.small_button("All").clicked() {
-                                    fc.folder = None;
-                                }
-                                let parts: Vec<&str> = cur.split('/').collect();
-                                for i in 0..parts.len() {
-                                    ui.label("›");
-                                    if ui.small_button(parts[i]).clicked() {
-                                        fc.folder = Some(parts[..=i].join("/"));
-                                    }
-                                }
-                            });
+                // Folder tree: libraries start collapsed at their top folders;
+                // each level opens on click. Clicking a name filters to that subtree.
+                let tree = self.data.tree.clone();
+                if !tree.is_empty() {
+                    egui::CollapsingHeader::new(RichText::new("FOLDERS").color(DIM).small().strong()).default_open(true).show(ui, |ui| {
+                        if fc.folder.is_some() && ui.small_button("Show all folders").clicked() {
+                            fc.folder = None;
                         }
-                        for (f, c) in folders.iter().take(80) {
-                            let name = if f.is_empty() { "(root)" } else { f.as_str() };
-                            if ui.selectable_label(fc.folder.as_deref() == Some(f.as_str()), format!("{name}  {c}")).clicked() {
-                                fc.folder = Some(f.clone());
-                            }
+                        for lib in &tree {
+                            folder_node(ui, lib, &mut fc, true);
                         }
                     });
                 }

@@ -22,9 +22,10 @@ pub struct Resp {
     pub facets: Vec<(&'static str, Vec<(String, i64)>)>,
     pub libs: Vec<Library>,
     pub title: Option<String>,
+    pub tree: Vec<query::FolderNode>,
 }
 
-pub const FACETS: &[&str] = &["domain", "category", "instrument", "kind", "key", "lib", "folder", "tag"];
+pub const FACETS: &[&str] = &["domain", "category", "instrument", "kind", "key", "lib", "tag"];
 
 pub fn spawn(ctx: eframe::egui::Context) -> (Sender<Req>, Receiver<Resp>) {
     let (tx, rx) = channel::<Req>();
@@ -66,7 +67,8 @@ fn handle(db: &Db, index: &mut Option<Index>, req: Req, out: &Sender<Resp>) {
                 .map(|f| (*f, query::facet(db, &filter, f, if *f == "tag" { 60 } else { 80 }).unwrap_or_default()))
                 .collect();
             let libs = db.libraries().unwrap_or_default();
-            let _ = out.send(Resp { gen, rows, total, facets, libs, title: None });
+            let tree = query::folder_tree(db, &filter).unwrap_or_default();
+            let _ = out.send(Resp { gen, rows, total, facets, libs, title: None, tree });
         }
         Req::Similar { gen, id } => {
             if index.is_none() {
@@ -87,7 +89,7 @@ fn handle(db: &Db, index: &mut Option<Index>, req: Req, out: &Sender<Resp>) {
             }
             let name = rows.first().map(|s| s.name.clone()).unwrap_or_default();
             let total = rows.len() as i64;
-            let _ = out.send(Resp { gen, rows, total, facets: vec![], libs: db.libraries().unwrap_or_default(), title: Some(format!("Similar to {name}")) });
+            let _ = out.send(Resp { gen, rows, total, facets: vec![], libs: db.libraries().unwrap_or_default(), title: Some(format!("Similar to {name}")), tree: vec![] });
         }
         Req::Fav(id, on) => {
             let _ = db.set_favorite(id, on);

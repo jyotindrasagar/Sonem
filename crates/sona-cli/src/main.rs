@@ -26,6 +26,8 @@ LIBRARIES
                                   one-time local-LLM descriptions/tags (Ollama)
   sona export [dir]               write plain index files (MAP.md, sounds.tsv, hubs/*.md)
   sona status                     progress of every stage
+  sona update [--check]           update Sona from GitHub releases
+  sona version
 
 CONTROL THE OPEN APP (no mouse needed)
   sona app state | search <q> | filter <q> | clear | select <id> | next | prev
@@ -38,6 +40,7 @@ LOOKUP (what an AI should use)
   sona node <id | tag:x | cat:X | inst:x | key:F# | note:F# | type:x | lib:x | folder:x>
   sona similar <id> [--k N] [--aspect spectrum,timbre,pitch,amplitude] [--same-type]
   sona facets <query>             counts per type/category/instrument/key/kind/tag for a query
+  sona tree [lib] [folder]        browse the folder tree one level at a time
   sona path <id>...               absolute file paths (to hand to other tools)
   sona tag <id> +tag -tag ...     add/remove user tags
   sona fav <id> [off]
@@ -103,6 +106,20 @@ fn run() -> Result<()> {
     let db_path = sona_core::default_db_path();
     match cmd.as_str() {
         "help" | "-h" | "--help" => println!("{}", usage()),
+        "version" | "--version" | "-V" => println!("sona {}", sona_core::update::CURRENT),
+        "update" => {
+            use sona_core::update;
+            update::cleanup();
+            match update::check()? {
+                None => println!("Sona {} is the latest version", update::CURRENT),
+                Some(rel) if a.has("--check") => println!("update available: {} -> {}\n{}", update::CURRENT, rel.version, rel.notes),
+                Some(rel) => {
+                    update::stage(&rel, |m| eprintln!("{m}"))?;
+                    update::apply()?;
+                    println!("updated {} -> {} (restart Sona2 if it is open)", update::CURRENT, rel.version);
+                }
+            }
+        }
         "app" => {
             // Drive the open Sona2 window over its local control port.
             use std::io::{Read, Write};
@@ -227,6 +244,33 @@ fn run() -> Result<()> {
             for facet in ["domain", "category", "instrument", "kind", "key", "lib", "tag"] {
                 let v = query::facet(&db, &f, facet, 25)?;
                 println!("{facet}: {}", v.iter().map(|(k, c)| format!("{k}({c})")).collect::<Vec<_>>().join(" "));
+            }
+        }
+        "tree" => {
+            // Folder tree, one level at a time: `sona tree` (libraries),
+            // `sona tree <lib>` (its top folders), `sona tree <lib> <folder/path>`.
+            let db = Db::open(&db_path)?;
+            let tree = query::folder_tree(&db, &Filter::default())?;
+            let lib = a.pos.first().map(String::as_str);
+            let folder = a.pos.get(1).map(|s| s.replace('\\', "/"));
+            match lib {
+                None => {
+                    for l in &tree {
+                        println!("{}  sounds={}  folders={}", l.name, l.sounds, l.children.len());
+                    }
+                }
+                Some(name) => {
+                    let l = tree.iter().find(|l| l.name.eq_ignore_ascii_case(name)).ok_or_else(|| anyhow::anyhow!("no library {name}"))?;
+                    let node = match &folder {
+                        Some(f) => l.find(f.trim_matches('/')).ok_or_else(|| anyhow::anyhow!("no folder {f}"))?,
+                        None => l,
+                    };
+                    println!("{} / {}  sounds={} (here {})", l.name, node.path, node.sounds, node.files);
+                    for c in &node.children {
+                        println!("  {}/  sounds={}  subfolders={}  files_here={}", c.name, c.sounds, c.children.len(), c.files);
+                    }
+                    println!("list sounds: sona find lib:\"{}\" folder:\"{}\"", l.name, node.path);
+                }
             }
         }
         "path" => {

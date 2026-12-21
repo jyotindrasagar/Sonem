@@ -64,3 +64,6 @@ selection, playback), so no screen reading is needed:
 `sona app search "rustle type:sfx"`, `sona app select 123` (auditions it),
 `sona app next`, `sona app similar`, `sona app stop`, `sona app state`,
 `sona app add "D:\SFX\NewPack"`, `sona app help`.
+`sona app update` checks GitHub for a new version; `sona app update now`
+installs a downloaded one and restarts the window. `sona update` updates
+from the command line.
