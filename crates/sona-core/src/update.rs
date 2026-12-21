@@ -20,9 +20,40 @@ pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 pub const FILES: &[&str] = &["Sona2.exe", "sona.exe", "AI_GUIDE.md"];
 const MARKER: &str = "update.staged";
 
+/// GitHub token for private repositories: SONA_GITHUB_TOKEN / GITHUB_TOKEN /
+/// GH_TOKEN, else the GitHub CLI's login (`gh auth token`). Sent only to GitHub.
+fn token() -> Option<String> {
+    for k in ["SONA_GITHUB_TOKEN", "GITHUB_TOKEN", "GH_TOKEN"] {
+        if let Ok(t) = std::env::var(k) {
+            if !t.trim().is_empty() {
+                return Some(t.trim().to_string());
+            }
+        }
+    }
+    let mut cmd = std::process::Command::new("gh");
+    cmd.args(["auth", "token"]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let out = cmd.output().ok()?;
+    let t = String::from_utf8(out.stdout).ok()?.trim().to_string();
+    (out.status.success() && !t.is_empty()).then_some(t)
+}
+
+fn get(url: &str, accept: &str) -> ureq::Request {
+    let mut r = agent().get(url).set("User-Agent", "Sona-updater").set("Accept", accept);
+    if let Some(t) = token() {
+        r = r.set("Authorization", &format!("Bearer {t}"));
+    }
+    r
+}
+
 #[derive(Debug, Clone)]
 pub struct Asset {
     pub name: String,
+    /// API URL: works for private repositories with a token.
     pub url: String,
     pub size: u64,
     pub sha256: Option<String>,
@@ -53,15 +84,16 @@ fn agent() -> ureq::Agent {
 
 /// Latest published release, if it is newer than this build.
 pub fn check() -> Result<Option<Release>> {
-    let resp = agent()
-        .get(&format!("https://api.github.com/repos/{REPO}/releases/latest"))
-        .set("User-Agent", "Sona-updater")
-        .set("Accept", "application/vnd.github+json")
-        .call();
+    let resp = get(&format!("https://api.github.com/repos/{REPO}/releases/latest"), "application/vnd.github+json").call();
     let v: Value = match resp {
         Ok(r) => r.into_json()?,
-        // No release published yet.
-        Err(ureq::Error::Status(404, _)) => return Ok(None),
+        // No release yet, or a private repository without a usable token.
+        Err(ureq::Error::Status(404, _)) => {
+            if token().is_none() {
+                bail!("no release visible: the repository is private; sign in with `gh auth login` or set GITHUB_TOKEN");
+            }
+            return Ok(None);
+        }
         Err(e) => return Err(anyhow!(e).context("could not reach GitHub")),
     };
     let version = v["tag_name"].as_str().unwrap_or("").trim_start_matches(['v', 'V']).to_string();
@@ -75,7 +107,7 @@ pub fn check() -> Result<Option<Release>> {
         .filter_map(|a| {
             Some(Asset {
                 name: a["name"].as_str()?.to_string(),
-                url: a["browser_download_url"].as_str()?.to_string(),
+                url: a["url"].as_str()?.to_string(),
                 size: a["size"].as_u64().unwrap_or(0),
                 sha256: a["digest"].as_str().and_then(|d| d.strip_prefix("sha256:")).map(|s| s.to_lowercase()),
             })
@@ -85,7 +117,9 @@ pub fn check() -> Result<Option<Release>> {
 }
 
 fn download(url: &str) -> Result<Vec<u8>> {
-    let resp = agent().get(url).set("User-Agent", "Sona-updater").call()?;
+    // GitHub answers with a redirect to signed storage; ureq drops the
+    // Authorization header when the redirect leaves api.github.com.
+    let resp = get(url, "application/octet-stream").call()?;
     let mut buf = Vec::new();
     resp.into_reader().take(512 * 1024 * 1024).read_to_end(&mut buf)?;
     Ok(buf)
