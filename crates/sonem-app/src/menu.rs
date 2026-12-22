@@ -21,6 +21,7 @@ pub enum Act {
     Loop,
     Similar,
     Star,
+    Tags,
     Favorites,
     Sidebar,
     OnTop,
@@ -103,6 +104,7 @@ impl App {
                     self.star(on);
                 }
             }
+            Act::Tags => self.view.tags = self.selected().map(|s| s.id),
             Act::Favorites => self.facets.fav = !self.facets.fav,
             Act::Sidebar => self.set.sidebar = !self.set.sidebar,
             Act::OnTop => {
@@ -128,7 +130,7 @@ impl App {
 
     pub fn menu_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let mut hit = None;
-        let has_sel = self.sel.is_some();
+        let has_sel = self.selected().is_some();
         let crash = sonem_core::data_dir().join("crash.log");
         let mut item = |ui: &mut egui::Ui, on: bool, text: &str, keys: &str, act: Act| {
             if ui.add_enabled(on, egui::Button::new(text).shortcut_text(keys)).clicked() {
@@ -153,6 +155,7 @@ impl App {
                 item(ui, has_sel, "Copy file", "Ctrl+C", Act::Copy);
                 item(ui, has_sel, "Show in Explorer", "", Act::Reveal);
                 item(ui, has_sel, "Star / unstar", "Ctrl+D", Act::Star);
+                item(ui, has_sel, "Details and tags…", "", Act::Tags);
                 ui.separator();
                 item(ui, true, "Search", "Ctrl+F", Act::Search);
                 item(ui, true, "Clear search and filters", "Alt+Backspace", Act::ClearAll);
@@ -171,8 +174,17 @@ impl App {
             });
             ui.menu_button("View", |ui| {
                 ui.set_min_width(230.0);
-                item(ui, true, &tick(self.facets.fav, "Favorites only"), "Ctrl+Shift+F", Act::Favorites);
-                item(ui, true, &tick(self.set.sidebar, "Sidebar"), "Ctrl+B", Act::Sidebar);
+                item(ui, true, &tick(self.facets.fav, "Starred only"), "Ctrl+Shift+F", Act::Favorites);
+                item(ui, true, &tick(self.set.sidebar, "Browse panel"), "Ctrl+B", Act::Sidebar);
+                ui.separator();
+                for (l, name) in settings::LOOKS {
+                    if ui.radio(self.set.look == l, if l == settings::Look::Windows { "Look: same as Windows".into() } else { format!("{name} look") }).clicked() {
+                        self.set.look = l;
+                        self.apply_theme(ctx);
+                        ui.close_menu();
+                    }
+                }
+                ui.checkbox(&mut self.set.compact, "Smaller rows");
                 ui.separator();
                 egui::gui_zoom::zoom_menu_buttons(ui);
                 ui.separator();
@@ -188,7 +200,7 @@ impl App {
                 item(ui, true, "Check for updates", "", Act::CheckUpdate);
                 ui.checkbox(&mut self.set.auto_update, "Update automatically");
                 ui.separator();
-                ui.label(RichText::new(format!("Sonem {}", sonem_core::update::CURRENT)).color(DIM));
+                ui.label(RichText::new(format!("Sonem {}", sonem_core::update::CURRENT)).weak());
             });
         });
         if let Some(a) = hit {

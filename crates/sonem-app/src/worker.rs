@@ -27,9 +27,11 @@ pub struct Resp {
     pub libs: Vec<Library>,
     pub title: Option<String>,
     pub tree: Vec<query::FolderNode>,
+    /// Sounds per root note, C first.
+    pub roots: [i64; 12],
 }
 
-pub const FACETS: &[&str] = &["domain", "category", "instrument", "kind", "key", "lib", "tag"];
+pub const FACETS: &[&str] = &["category", "instrument", "kind"];
 
 pub type Log = Arc<Mutex<Vec<String>>>;
 
@@ -80,7 +82,7 @@ fn safe(db: &Db, index: &mut Option<Index>, req: Req, out: &Sender<Resp>, log: &
     log.lock().unwrap_or_else(|e| e.into_inner()).push(msg);
     if let Some(gen) = gen {
         let libs = db.libraries().unwrap_or_default();
-        let _ = out.send(Resp { gen, rows: vec![], total: 0, facets: vec![], libs, title: None, tree: vec![] });
+        let _ = out.send(Resp { gen, rows: vec![], total: 0, facets: vec![], libs, title: None, tree: vec![], roots: [0; 12] });
     }
 }
 
@@ -91,11 +93,13 @@ fn handle(db: &Db, index: &mut Option<Index>, req: Req, out: &Sender<Resp>) -> a
             let total = query::count(db, &filter)?;
             let facets = FACETS
                 .iter()
-                .map(|f| (*f, query::facet(db, &filter, f, if *f == "tag" { 60 } else { 80 }).unwrap_or_default()))
+                .map(|f| (*f, query::facet(db, &filter, f, 80).unwrap_or_default()))
                 .collect();
             let libs = db.libraries().unwrap_or_default();
+            let minor = filter.key.as_deref().and_then(|k| if k.contains("minor") { Some(true) } else if k.contains("major") { Some(false) } else { None });
+            let roots = query::roots(db, &filter, minor).unwrap_or_default();
             let tree = query::folder_tree(db, &filter).unwrap_or_default();
-            let _ = out.send(Resp { gen, rows, total, facets, libs, title: None, tree });
+            let _ = out.send(Resp { gen, rows, total, facets, libs, title: None, tree, roots });
         }
         Req::Similar { gen, id } => {
             if index.is_none() {
@@ -116,7 +120,7 @@ fn handle(db: &Db, index: &mut Option<Index>, req: Req, out: &Sender<Resp>) -> a
             }
             let name = rows.first().map(|s| s.name.clone()).unwrap_or_default();
             let total = rows.len() as i64;
-            let _ = out.send(Resp { gen, rows, total, facets: vec![], libs: db.libraries().unwrap_or_default(), title: Some(format!("Similar to {name}")), tree: vec![] });
+            let _ = out.send(Resp { gen, rows, total, facets: vec![], libs: db.libraries().unwrap_or_default(), title: Some(format!("Similar to {name}")), tree: vec![], roots: [0; 12] });
         }
         Req::Fav(id, on) => {
             db.set_favorite(id, on)?;

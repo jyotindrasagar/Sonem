@@ -3,6 +3,27 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Look {
+    Light,
+    Dark,
+    Windows,
+}
+
+pub const LOOKS: [(Look, &str); 3] = [(Look::Light, "Light"), (Look::Dark, "Dark"), (Look::Windows, "Same as Windows")];
+
+impl Look {
+    pub fn parse(s: &str) -> Option<Look> {
+        match s {
+            "light" => Some(Look::Light),
+            "dark" => Some(Look::Dark),
+            "windows" | "auto" => Some(Look::Windows),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -18,6 +39,10 @@ pub struct Settings {
     pub ai_model: String,
     pub sidebar: bool,
     pub on_top: bool,
+    pub look: Look,
+    /// Show more, smaller rows.
+    pub compact: bool,
+    pub browse_categories: bool,
 }
 
 impl Default for Settings {
@@ -33,6 +58,9 @@ impl Default for Settings {
             ai_model: String::new(),
             sidebar: true,
             on_top: false,
+            look: Look::Light,
+            compact: false,
+            browse_categories: false,
         }
     }
 }
@@ -64,6 +92,7 @@ impl Settings {
 #[derive(Clone, Copy, PartialEq)]
 pub enum Page {
     Libraries,
+    Look,
     Index,
     Ai,
     Playback,
@@ -71,8 +100,9 @@ pub enum Page {
     Shortcuts,
 }
 
-pub const PAGES: [(Page, &str); 6] = [
+pub const PAGES: [(Page, &str); 7] = [
     (Page::Libraries, "Libraries"),
+    (Page::Look, "Look"),
     (Page::Index, "Indexing"),
     (Page::Ai, "Local AI"),
     (Page::Playback, "Playback"),
@@ -112,7 +142,7 @@ impl App {
         egui::Window::new("Settings")
             .open(&mut open)
             .collapsible(false)
-            .default_size([640.0, 420.0])
+            .default_size([660.0, 440.0])
             .default_pos(ctx.screen_rect().center() - Vec2::new(320.0, 230.0))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -123,6 +153,7 @@ impl App {
                 ui.separator();
                 egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(360.0).show(ui, |ui| match page {
                     Page::Libraries => self.page_libraries(ui, ctx),
+                    Page::Look => self.page_look(ui, ctx),
                     Page::Index => self.page_index(ui, ctx),
                     Page::Ai => self.page_ai(ui, ctx),
                     Page::Playback => self.page_playback(ui),
@@ -130,7 +161,7 @@ impl App {
                     Page::Shortcuts => {
                         egui::Grid::new("keys").num_columns(2).spacing([24.0, 6.0]).show(ui, |ui| {
                             for (k, what) in KEYS {
-                                ui.label(RichText::new(*k).color(MINT));
+                                ui.label(RichText::new(*k).strong());
                                 ui.label(*what);
                                 ui.end_row();
                             }
@@ -149,7 +180,7 @@ impl App {
             if ui.button("+ Add folders").clicked() {
                 self.pick_folders(ctx);
             }
-            ui.label(RichText::new("All subfolders are included. You can also drop folders on the window.").small().color(DIM));
+            ui.label(RichText::new("All subfolders are included. You can also drop folders on the window.").small().weak());
         });
         ui.add_space(6.0);
         let busy = self.prog.running.load(Relaxed);
@@ -158,7 +189,7 @@ impl App {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(&l.name).strong());
-                    ui.label(RichText::new(format!("{} sounds, {} indexed", l.sounds, l.analyzed)).color(DIM));
+                    ui.label(RichText::new(format!("{} sounds, {} indexed", l.sounds, l.analyzed)).weak());
                     if !std::path::Path::new(&l.path).is_dir() {
                         ui.label(RichText::new("offline").color(WARN)).on_hover_text("The drive or folder is not reachable. Its records are kept.");
                     }
@@ -169,12 +200,12 @@ impl App {
                             }
                             if ui.button(RichText::new("Remove from Sonem").color(WARN)).clicked() {
                                 self.remove_ask = None;
-                                self.facets.lib.remove(&l.name);
+                                self.facets.lib = None;
                                 self.facets.folder = None;
                                 let _ = self.tx.send(Req::RemoveLibrary(l.id));
                                 self.request(true);
                             }
-                            ui.label(RichText::new("Files stay on disk. Stars and tags are lost.").small().color(DIM));
+                            ui.label(RichText::new("Files stay on disk. Stars and tags are lost.").small().weak());
                         } else {
                             let r = ui.add_enabled(!busy, egui::Button::new("Remove"));
                             if r.on_disabled_hover_text("Pause indexing first").clicked() {
@@ -186,12 +217,27 @@ impl App {
                         }
                     });
                 });
-                ui.label(RichText::new(&l.path).small().color(DIM));
+                ui.label(RichText::new(&l.path).small().weak());
             });
         }
         if self.data.libs.is_empty() {
-            ui.label(RichText::new("No libraries yet.").color(DIM));
+            ui.label(RichText::new("No libraries yet.").weak());
         }
+    }
+
+    fn page_look(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let before = self.set.look;
+        ui.horizontal(|ui| {
+            for (l, name) in LOOKS {
+                ui.selectable_value(&mut self.set.look, l, name);
+            }
+        });
+        if self.set.look != before {
+            self.apply_theme(ctx);
+        }
+        ui.add_space(6.0);
+        ui.checkbox(&mut self.set.compact, "Smaller rows, so more sounds fit");
+        ui.checkbox(&mut self.set.sidebar, "Show the browse panel");
     }
 
     fn page_index(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -204,7 +250,7 @@ impl App {
                     self.prog.stop.store(true, Relaxed);
                 }
                 let (d, t) = (self.prog.done.load(Relaxed), self.prog.total.load(Relaxed));
-                ui.label(RichText::new(format!("{}  {d}/{t}", self.prog.stage())).color(DIM));
+                ui.label(RichText::new(format!("{}  {d}/{t}", self.prog.stage())).weak());
             } else if ui.button("Index now").clicked() {
                 self.start_index(ctx);
             }
@@ -216,7 +262,7 @@ impl App {
         ui.add_space(10.0);
         let n = self.unreadable.list.len();
         if n == 0 {
-            ui.label(RichText::new("Every indexed file could be read.").color(DIM));
+            ui.label(RichText::new("Every indexed file could be read.").weak());
             return;
         }
         ui.horizontal(|ui| {
@@ -228,13 +274,13 @@ impl App {
         for (_, why, path) in self.unreadable.list.iter().take(200) {
             let name = std::path::Path::new(path).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
             ui.label(RichText::new(name)).on_hover_text(path);
-            ui.label(RichText::new(why).small().color(DIM));
+            ui.label(RichText::new(why).small().weak());
         }
     }
 
     fn page_ai(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.label("A local model (Ollama) can write a short description and extra tags for each sound.");
-        ui.label(RichText::new("It runs once, during indexing, and never while you browse.").color(DIM));
+        ui.label(RichText::new("It runs once, during indexing, and never while you browse.").weak());
         ui.add_space(6.0);
         ui.checkbox(&mut self.set.use_ai, "Describe sounds with local AI after analysis");
         let models = self.ai_models.lock().unwrap().clone();
@@ -254,7 +300,7 @@ impl App {
         }
         ui.add_space(6.0);
         let (done, all) = self.data.libs.iter().fold((0, 0), |a, l| (a.0 + l.enriched, a.1 + l.sounds));
-        ui.label(RichText::new(format!("{done} of {all} sounds described. Start it with “Index now”.")).color(DIM));
+        ui.label(RichText::new(format!("{done} of {all} sounds described. Start it with “Index now”.")).weak());
     }
 
     fn page_playback(&mut self, ui: &mut egui::Ui) {
@@ -270,7 +316,7 @@ impl App {
     fn page_updates(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.label(RichText::new(format!("Sonem {}", sonem_core::update::CURRENT)).strong());
         ui.checkbox(&mut self.set.auto_update, "Download and install updates automatically");
-        ui.label(RichText::new("A downloaded update is installed when Sonem closes, or right away with Restart.").small().color(DIM));
+        ui.label(RichText::new("A downloaded update is installed when Sonem closes, or right away with Restart.").small().weak());
         ui.add_space(6.0);
         let st = self.upd.lock().unwrap().clone();
         let text = match &st {

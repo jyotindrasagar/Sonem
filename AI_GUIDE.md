@@ -30,6 +30,8 @@ category and descriptions, ranked by relevance. Filters (AND-combined):
 | `key:` | musical key; bare root also matches pitched SFX | `key:F#`, `key:Gbm`, `key:"C major"` |
 | `note:` | dominant pitch (class or with octave) | `note:F#`, `note:A3` |
 | `bpm:` | tempo, exact (+/-2) or range | `bpm:128`, `bpm:118..126` |
+| `bright:` | tone: `dark`, `bright` or spectral centre in Hz | `bright:dark`, `bright:>2000` |
+| `loud:` | level: `quiet`, `loud` or average dB | `loud:loud`, `loud:-20..-10` |
 | `dur:` | seconds | `dur:<2`, `dur:5..30`, `dur:>60` |
 | `is:` | loop, oneshot, full, stem, ambience, tonal, noisy, fav | `is:loop is:tonal` |
 | `lib:` / `folder:` | library name or id / folder prefix | `lib:"Boom"` `folder:Foley/Cloth` |

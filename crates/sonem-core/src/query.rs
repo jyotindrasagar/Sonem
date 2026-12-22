@@ -26,6 +26,10 @@ pub struct Filter {
     pub note: Option<String>,
     pub bpm: Option<(f64, f64)>,
     pub dur: Option<(f64, f64)>,
+    /// Spectral centre in Hz: low is dark, high is bright.
+    pub bright: Option<(f64, f64)>,
+    /// Average level in dB.
+    pub loud: Option<(f64, f64)>,
     pub kinds: Vec<String>,
     pub tonal: Option<bool>,
     pub fav: bool,
@@ -94,6 +98,16 @@ impl Filter {
                 "note" | "pitch" | "n" => f.note = Some(v),
                 "bpm" | "tempo" => f.bpm = range(&v, 2.0),
                 "dur" | "duration" | "len" => f.dur = range(&v, 0.5),
+                "bright" | "brightness" | "tone" => f.bright = match v.to_lowercase().as_str() {
+                    "dark" => Some((0.0, 330.0)),
+                    "bright" => Some((725.0, f64::MAX)),
+                    v => range(v, 50.0),
+                },
+                "loud" | "loudness" | "level" => f.loud = match v.to_lowercase().as_str() {
+                    "quiet" => Some((-1000.0, -25.0)),
+                    "loud" => Some((-18.0, 1000.0)),
+                    v => range(v, 1.5).map(|(a, b)| (if a == 0.0 { -1000.0 } else { a }, b)),
+                },
                 "lib" | "library" => f.libs.push(v),
                 "folder" | "in" | "path" => f.folder = Some(v.replace('\\', "/")),
                 "id" => f.ids.extend(v.split(',').filter_map(|s| s.parse::<i64>().ok())),
@@ -197,25 +211,30 @@ impl Filter {
         }
         if let Some(k) = &self.key {
             if skip != "key" {
-                if let Some((pc, mode)) = parse_key(k) {
+                // Several keys ("Am,C") mean any of them; "minor" alone means any root.
+                let mut any: Vec<String> = vec![];
+                for k in k.split(',').map(str::trim).filter(|k| !k.is_empty()) {
+                    if ["minor", "major"].contains(&k.to_lowercase().as_str()) {
+                        let a = ph(&mut p, Value::Text(format!("% {}", k.to_lowercase())));
+                        any.push(format!("s.musical_key LIKE {a}"));
+                        continue;
+                    }
+                    let Some((pc, mode)) = parse_key(k) else { continue };
                     // Enharmonics are normalised to sharps at index time.
                     let root = NOTES[pc];
-                    let pat = match mode {
-                        Some(true) => format!("{root} minor"),
-                        Some(false) => format!("{root} major"),
-                        None => format!("{root} %"),
-                    };
-                    let a = ph(&mut p, Value::Text(pat));
-                    // A bare root also matches tonal SFX whose pitch is that note.
-                    if mode.is_none() {
+                    if let Some(minor) = mode {
+                        let a = ph(&mut p, Value::Text(format!("{root} {}", if minor { "minor" } else { "major" })));
+                        any.push(format!("s.musical_key={a}"));
+                    } else {
+                        // A bare root also matches tonal SFX whose pitch is that note.
+                        let a = ph(&mut p, Value::Text(format!("{root} %")));
                         let b = ph(&mut p, Value::Text(root.to_string()));
                         let c = ph(&mut p, Value::Text(format!("note {root}")));
-                        w.push(format!(
-                            "(s.musical_key LIKE {a} OR s.musical_key={b} OR s.id IN (SELECT sound_id FROM tags WHERE tag={c}))"
-                        ));
-                    } else {
-                        w.push(format!("s.musical_key LIKE {a}"));
+                        any.push(format!("s.musical_key LIKE {a} OR s.musical_key={b} OR s.id IN (SELECT sound_id FROM tags WHERE tag={c})"));
                     }
+                }
+                if !any.is_empty() {
+                    w.push(format!("({})", any.join(" OR ")));
                 }
             }
         }
@@ -243,6 +262,13 @@ impl Filter {
                 let x = ph(&mut p, Value::Real(a));
                 let y = ph(&mut p, Value::Real(b));
                 w.push(format!("s.duration BETWEEN {x} AND {y}"));
+            }
+        }
+        for (col, v) in [("s.brightness", self.bright), ("s.rms_db", self.loud)] {
+            if let Some((a, b)) = v {
+                let x = ph(&mut p, Value::Real(a));
+                let y = ph(&mut p, Value::Real(b));
+                w.push(format!("{col} BETWEEN {x} AND {y}"));
             }
         }
         if let Some(t) = self.tonal {
@@ -357,9 +383,61 @@ pub fn facet(db: &Db, f: &Filter, facet: &str, limit: usize) -> Result<Vec<(Stri
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+/// Sounds per root note (C, C#, … B) under the current filter without its key,
+/// counted as the key filter itself would match them. With a mode, only
+/// sounds in a key of that mode count.
+pub fn roots(db: &Db, f: &Filter, minor: Option<bool>) -> Result<[i64; 12]> {
+    let (w, p, _) = f.sql("key");
+    let from = "FROM sounds s JOIN libraries l ON l.id=s.lib_id";
+    let root = "CASE WHEN substr(s.musical_key,2,1)='#' THEN substr(s.musical_key,1,2) ELSE substr(s.musical_key,1,1) END";
+    let sql = match minor {
+        Some(m) => format!("SELECT {root} k, COUNT(*) {from} WHERE {w} AND s.musical_key LIKE '% {}' GROUP BY k", if m { "minor" } else { "major" }),
+        None => format!(
+            "SELECT k, COUNT(*) FROM (SELECT s.id i, {root} k {from} WHERE {w} AND s.musical_key<>''
+             UNION SELECT s.id, substr(t.tag,6) FROM tags t JOIN sounds s ON s.id=t.sound_id JOIN libraries l ON l.id=s.lib_id
+             WHERE t.tag LIKE 'note %' AND {w}) GROUP BY k"
+        ),
+    };
+    let mut out = [0; 12];
+    let mut st = db.conn.prepare_cached(&sql)?;
+    let mut rows = st.query(rusqlite::params_from_iter(p.iter()))?;
+    while let Some(r) = rows.next()? {
+        let k: String = r.get(0)?;
+        if let Some(i) = NOTES.iter().position(|n| *n == k) {
+            out[i] = r.get(1)?;
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The number on a piano key must be what a click on it finds.
+    #[test]
+    fn root_counts_match_the_filter() {
+        let dir = std::env::temp_dir().join(format!("sonem-roots-{}", std::process::id()));
+        let db = Db::open(&dir.join("t.db")).unwrap();
+        db.conn.execute_batch("INSERT INTO libraries(id,path,name,added) VALUES(1,'x','x',0)").unwrap();
+        for (i, (key, tag)) in [("A minor", "note A"), ("A major", ""), ("A#", ""), ("", "note A#"), ("C# minor", "note A"), ("", "")].iter().enumerate() {
+            db.conn.execute("INSERT INTO sounds(id,lib_id,path,name,folder,ext,size,mtime,musical_key,brightness,rms_db) VALUES(?1,1,?1,?1,'','wav',1,1,?2,?3,-20)", rusqlite::params![i as i64 + 1, key, i as f64 * 300.0]).unwrap();
+            if !tag.is_empty() {
+                db.conn.execute("INSERT INTO tags(sound_id,tag,source,conf) VALUES(?1,?2,'audio',1)", rusqlite::params![i as i64 + 1, tag]).unwrap();
+            }
+        }
+        for (mode, suffix) in [(None, ""), (Some(true), " minor"), (Some(false), " major")] {
+            let got = roots(&db, &Filter::default(), mode).unwrap();
+            for (i, n) in NOTES.iter().enumerate() {
+                let f = Filter { key: Some(format!("{n}{suffix}")), ..Default::default() };
+                assert_eq!(got[i], count(&db, &f).unwrap(), "{n}{suffix}");
+            }
+        }
+        let n = |q: &str| count(&db, &Filter::parse(q)).unwrap();
+        assert_eq!((n("key:A,A#"), n("key:minor"), n("key:Am,C#m"), n("bright:dark"), n("loud:-25..-15"), n("loud:loud"), n("loud:<-10")), (5, 2, 2, 2, 6, 0, 6));
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn parse() {
         let f = Filter::parse(r#"rustle -indoor type:tonal key:Gbm bpm:118..126 dur:<2 is:loop lib:"Boom Lib""#);

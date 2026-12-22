@@ -73,6 +73,11 @@ pub const HELP: &str = "app commands:
   play [id] | stop | pause   audition
   random                     play a random sound from the results
   loop on|off
+  key [A C# minor]           set the piano keys (no argument: any key)
+  knob <tempo|length|tone|loudness> <-1..1>   0 = any
+  browse folders|categories|off
+  theme light|dark|windows
+  window <1400x880>
   similar [id]               list sounds similar to the selection
   fav [off]                  star the selection
   copy                       put the selected file on the clipboard
