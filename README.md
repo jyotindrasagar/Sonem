@@ -8,7 +8,7 @@ search and filter across all of them, or let an AI do it.
 
 ## Download
 
-From the [releases page](https://github.com/jyotindrasagar/Sona-0wO/releases):
+From the [releases page](https://github.com/jyotindrasagar/Sonem/releases):
 
 | System | File | How |
 |---|---|---|

@@ -41,7 +41,7 @@ const INSIDE: &str = "Sonem.app/Contents";
 #[cfg(not(any(windows, target_os = "macos")))]
 const INSIDE: &str = "Sonem";
 
-pub const PAGE: &str = "https://github.com/jyotindrasagar/Sona-0wO/releases";
+pub const PAGE: &str = "https://github.com/jyotindrasagar/Sonem/releases";
 const MARKER: &str = "update.staged";
 
 /// GitHub token for private repositories: SONEM_GITHUB_TOKEN / GITHUB_TOKEN /
