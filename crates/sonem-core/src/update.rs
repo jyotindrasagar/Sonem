@@ -16,7 +16,8 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::time::Duration;
 
-pub const REPO: &str = "jyotindrasagar/Sona-0wO";
+/// By number, not by name, so that renaming the repository does not cut off updates.
+const API: &str = "https://api.github.com/repositories/1505443621";
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 /// Files a release may replace, relative to `base()`. Anything else in it is ignored.
 #[cfg(windows)]
@@ -125,7 +126,7 @@ pub fn is_newer(candidate: &str, current: &str) -> bool {
 }
 
 fn agent() -> ureq::Agent {
-    ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(10)).timeout_read(Duration::from_secs(60)).build()
+    ureq::AgentBuilder::new().redirect_auth_headers(ureq::RedirectAuthHeaders::SameHost).timeout_connect(Duration::from_secs(10)).timeout_read(Duration::from_secs(60)).build()
 }
 
 fn release(v: &Value) -> Option<Release> {
@@ -150,7 +151,7 @@ fn release(v: &Value) -> Option<Release> {
 
 /// Newest published release for this system, if it is newer than this build.
 pub fn check() -> Result<Option<Release>> {
-    let resp = get(&format!("https://api.github.com/repos/{REPO}/releases?per_page=50"), "application/vnd.github+json").call();
+    let resp = get(&format!("{API}/releases?per_page=50"), "application/vnd.github+json").call();
     let v: Value = match resp {
         Ok(r) => r.into_json()?,
         // A private repository without a usable token.

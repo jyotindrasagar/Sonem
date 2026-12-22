@@ -100,3 +100,10 @@ Crates: `sonem-core` (index, analysis, query, graph, enrich), `sonem-cli`
 (`sonem.exe`), `sonem-app` (`SonemApp.exe`, egui).
 
 Want to change or add something? See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## Contact and license
+
+Questions, ideas or a problem: hello@dieablo.com, or open an issue.
+
+MIT license, see [LICENSE](LICENSE): use it, change it and share it, as long as
+the copyright notice stays in.
