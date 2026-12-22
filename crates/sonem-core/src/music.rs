@@ -102,7 +102,7 @@ pub fn detect_key(chroma: &[f64; 12]) -> Option<(usize, bool, f64)> {
         scores.push((corr(chroma, &MAJOR, pc), pc, false));
         scores.push((corr(chroma, &MINOR, pc), pc, true));
     }
-    scores.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+    scores.sort_by(|a, b| b.0.total_cmp(&a.0));
     let (best, pc, minor) = scores[0];
     let second = scores[1].0;
     // Confidence blends absolute fit with the margin over the runner-up.
@@ -156,7 +156,9 @@ pub fn name_hints(text: &str) -> NameHints {
                 || tl.ends_with("minor")
                 || tl.ends_with("major")
                 || (t.len() == 2 && t.ends_with('b')));
-        let after_key_word = i > 0 && orig[i - 1].eq_ignore_ascii_case("key");
+        // "Key_F#m", "Key of F"
+        let word = |back: usize, w: &str| i.checked_sub(back).is_some_and(|j| orig[j].eq_ignore_ascii_case(w));
+        let after_key_word = word(1, "key") || (word(2, "key") && word(1, "of"));
         if looks_key || after_key_word {
             // Single capital letters are ambiguous ("A" as an article, "B" side);
             // accept them only next to a musical context word.
@@ -183,6 +185,18 @@ pub fn name_hints(text: &str) -> NameHints {
                         }
                     }
                 }
+                // "MIN F#", "MAJ A" put the mode first; "MAJ_MIN G" says both, so neither.
+                if k.1.is_none() {
+                    let (min, maj) = (word(1, "min") || word(1, "minor"), word(1, "maj") || word(1, "major"));
+                    let both = (min && word(2, "maj")) || (maj && word(2, "min"));
+                    if (min || maj) && !both {
+                        k.1 = Some(min);
+                    }
+                }
+                // "F#_Gb" names one pitch twice: keep the mode found with the first.
+                if k.1.is_none() && h.key.is_some_and(|p| p.0 == k.0) {
+                    continue;
+                }
                 h.key = Some(k);
             }
         }
@@ -203,6 +217,10 @@ mod tests {
         let h = name_hints("Pad Gb minor 90 BPM");
         assert_eq!(h.bpm, Some(90.0));
         assert_eq!(h.key, Some((6, Some(true))));
+        assert_eq!(name_hints("12 Second Guess - MIN F").key, Some((5, Some(true))));
+        assert_eq!(name_hints("06 Warm Frequency - MAJ A").key, Some((9, Some(false))));
+        assert_eq!(name_hints("04 Frequency - MAJ_MIN G").key, Some((7, None)));
+        assert_eq!(name_hints("Key of A#_Bb").key, Some((10, None)));
         assert!(name_hints("A door slam").key.is_none());
         assert_eq!(parse_key("Ebmaj"), Some((3, Some(false))));
     }

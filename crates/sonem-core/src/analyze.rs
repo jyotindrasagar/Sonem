@@ -4,7 +4,7 @@
 
 use crate::music;
 use rustfft::{num_complex::Complex, FftPlanner};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 pub const RATE: u32 = 22050;
 pub const N_FFT: usize = 2048;
@@ -21,7 +21,7 @@ pub const F_PITCH: usize = 65; // pitch sin/cos of pitch class, octave, tonal (4
 pub const F_AMP: usize = 69; // log dur, crest, attack, onset rate, tail, rms, low, high (8)
 pub const F_LEN: usize = 77;
 
-#[derive(Debug, Clone, Serialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Analysis {
     pub peak_db: f64,
     pub rms_db: f64,
@@ -49,6 +49,27 @@ pub struct Analysis {
     pub fades: (bool, bool),
     pub silent: bool,
     pub features: Vec<f32>,
+}
+
+impl Analysis {
+    /// Replace NaN/inf (corrupt float audio) so results can always be stored.
+    pub fn make_finite(&mut self) {
+        for v in [
+            &mut self.peak_db, &mut self.rms_db, &mut self.crest_db, &mut self.brightness, &mut self.rolloff,
+            &mut self.noisiness, &mut self.zcr, &mut self.low_ratio, &mut self.high_ratio, &mut self.onset_rate,
+            &mut self.attack_ms, &mut self.tail_ratio, &mut self.pitch_conf, &mut self.key_conf, &mut self.bpm_conf,
+            &mut self.tonal, &mut self.loopable,
+        ] {
+            if !v.is_finite() {
+                *v = 0.0;
+            }
+        }
+        self.bpm = self.bpm.filter(|b| b.is_finite() && *b > 1.0);
+        self.pitch_hz = self.pitch_hz.filter(|h| h.is_finite() && *h > 0.0);
+        for f in self.features.iter_mut().filter(|f| !f.is_finite()) {
+            *f = 0.0;
+        }
+    }
 }
 
 fn db(x: f64) -> f64 {
@@ -306,7 +327,7 @@ fn pick_onsets(flux: &[f64]) -> Vec<usize> {
         let lo = i.saturating_sub(w);
         let hi = (i + w).min(norm.len());
         let mut local: Vec<f64> = norm[lo..hi].to_vec();
-        local.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        local.sort_by(|a, b| a.total_cmp(b));
         let median = local[local.len() / 2];
         let thr = median + 0.12;
         if norm[i] > thr && norm[i] >= norm[i - 1] && norm[i] >= norm[i + 1] {
@@ -356,7 +377,11 @@ fn tempo(flux: &[f64], fps: f64) -> Option<(f64, f64)> {
         + if lag > min_lag && lag < max_lag {
             let (a, b, c) = (raw[lag - 1], raw[lag], raw[lag + 1]);
             let d = a - 2.0 * b + c;
-            if d.abs() > 1e-12 { 0.5 * (a - c) / d } else { 0.0 }
+            // When the chosen lag is not a local peak (the prior or the double-lag
+            // bonus picked it) this extrapolates without bound, even to a negative
+            // lag, so a fit outside the neighbouring lags is ignored.
+            let shift = if d < -1e-12 { 0.5 * (a - c) / d } else { 0.0 };
+            if shift.abs() <= 1.0 { shift } else { 0.0 }
         } else {
             0.0
         };
@@ -433,7 +458,7 @@ fn yin_track(x: &[f32], sr: f64) -> (Option<f64>, f64, f64) {
     // Median in the MIDI domain, then confidence from how many frames agree
     // within a semitone (stable pitch = tonal sound effect / musical note).
     let mut midis: Vec<f64> = f0s.iter().map(|(f, _)| music::hz_to_midi(*f)).collect();
-    midis.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    midis.sort_by(|a, b| a.total_cmp(b));
     let med = midis[midis.len() / 2];
     let agree = f0s
         .iter()
@@ -496,6 +521,10 @@ pub fn snap_bpm_to_length(bpm: f64, duration: f64) -> Option<f64> {
 
 /// Fold a tempo into the 70..180 range most libraries label with.
 pub fn fold_bpm(mut bpm: f64) -> f64 {
+    // Zero, negative and non-finite input would never reach the range.
+    if !bpm.is_finite() || bpm <= 1.0 {
+        return 0.0;
+    }
     while bpm < 70.0 {
         bpm *= 2.0;
     }
@@ -518,6 +547,43 @@ mod tests {
         let a = analyze(&x, RATE, 2.0);
         assert_eq!(a.note, "F#4");
         assert!(a.tonal > 0.6, "tonal {}", a.tonal);
+    }
+    #[test]
+    fn tempo_never_negative() {
+        // Regression: an off-peak lag gave a negative tempo and `fold_bpm` spun forever.
+        for b in [-3.0, 0.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e-300] {
+            assert_eq!(fold_bpm(b), 0.0);
+        }
+        let fps = RATE as f64 / HOP as f64;
+        let mut seed = 9u32;
+        for n in (40..2400).step_by(37) {
+            let mut level = 0.0;
+            let flux: Vec<f64> = (0..n)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    level = level * 0.9 + (seed >> 8) as f64 / (1u32 << 24) as f64;
+                    level
+                })
+                .collect();
+            if let Some((bpm, _)) = tempo(&flux, fps) {
+                assert!((50.0..=260.0).contains(&bpm), "n={n} bpm={bpm}");
+            }
+        }
+    }
+    #[test]
+    fn odd_audio_is_finite() {
+        let cases: Vec<Vec<f32>> = vec![
+            vec![], vec![0.0; 10], vec![0.0; 300], vec![1.0; 2047], vec![-1.0; 2048], vec![0.0; 60000],
+            vec![f32::MAX; 5000], (0..70000).map(|i| if i % 2 == 0 { 1.0 } else { -1.0 }).collect(),
+            (0..70000).map(|i| if i == 35000 { 1.0 } else { 0.0 }).collect(),
+        ];
+        for c in cases {
+            let mut a = analyze(&c, RATE, c.len() as f64 / RATE as f64);
+            a.make_finite();
+            assert_eq!(a.features.len(), F_LEN);
+            let s = serde_json::to_string(&a).unwrap();
+            serde_json::from_str::<Analysis>(&s).unwrap();
+        }
     }
     #[test]
     fn click_tempo() {

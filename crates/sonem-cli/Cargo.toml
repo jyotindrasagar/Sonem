@@ -1,13 +1,13 @@
 [package]
-name = "sona-cli"
+name = "sonem-cli"
 version.workspace = true
 edition.workspace = true
 
 [[bin]]
-name = "sona"
+name = "sonem"
 path = "src/main.rs"
 
 [dependencies]
-sona-core = { path = "../sona-core" }
+sonem-core = { path = "../sonem-core" }
 anyhow.workspace = true
 serde_json.workspace = true

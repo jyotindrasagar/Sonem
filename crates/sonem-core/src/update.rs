@@ -1,6 +1,6 @@
 //! Self-update from GitHub Releases.
 //!
-//! A release carries the program files as plain assets (Sona2.exe, sona.exe,
+//! A release carries the program files as plain assets (SonemApp.exe, sonem.exe,
 //! AI_GUIDE.md) plus SHA256SUMS.txt. Updating = download each to `<name>.new`
 //! beside the running exe, verify size and SHA-256, then swap: Windows lets a
 //! running exe be renamed, so `<name>` -> `<name>.old`, `<name>.new` -> `<name>`.
@@ -17,13 +17,13 @@ use std::time::Duration;
 pub const REPO: &str = "jyotindrasagar/Sona-0wO";
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 /// Files a release may replace. Anything else in a release is ignored.
-pub const FILES: &[&str] = &["Sona2.exe", "sona.exe", "AI_GUIDE.md"];
+pub const FILES: &[&str] = &["SonemApp.exe", "sonem.exe", "AI_GUIDE.md"];
 const MARKER: &str = "update.staged";
 
-/// GitHub token for private repositories: SONA_GITHUB_TOKEN / GITHUB_TOKEN /
+/// GitHub token for private repositories: SONEM_GITHUB_TOKEN / GITHUB_TOKEN /
 /// GH_TOKEN, else the GitHub CLI's login (`gh auth token`). Sent only to GitHub.
 fn token() -> Option<String> {
-    for k in ["SONA_GITHUB_TOKEN", "GITHUB_TOKEN", "GH_TOKEN"] {
+    for k in ["SONEM_GITHUB_TOKEN", "GITHUB_TOKEN", "GH_TOKEN"] {
         if let Ok(t) = std::env::var(k) {
             if !t.trim().is_empty() {
                 return Some(t.trim().to_string());
@@ -43,7 +43,7 @@ fn token() -> Option<String> {
 }
 
 fn get(url: &str, accept: &str) -> ureq::Request {
-    let mut r = agent().get(url).set("User-Agent", "Sona-updater").set("Accept", accept);
+    let mut r = agent().get(url).set("User-Agent", "Sonem-updater").set("Accept", accept);
     if let Some(t) = token() {
         r = r.set("Authorization", &format!("Bearer {t}"));
     }
@@ -159,7 +159,7 @@ pub fn stage(rel: &Release, progress: impl Fn(&str)) -> Result<Vec<String>> {
         std::fs::write(dir.join(format!("{}.new", a.name)), &data)?;
         staged.push(a.name.clone());
     }
-    if staged.iter().all(|n| n != "Sona2.exe" && n != "sona.exe") {
+    if staged.iter().all(|n| n != "SonemApp.exe" && n != "sonem.exe") {
         bail!("release {} contains no program files", rel.version);
     }
     std::fs::write(dir.join(MARKER), &rel.version)?;

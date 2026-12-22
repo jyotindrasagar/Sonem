@@ -1,9 +1,9 @@
-//! `sona` — command-line access to the catalog, designed for AI agents:
+//! `sonem` — command-line access to the catalog, designed for AI agents:
 //! compact one-line-per-sound output, a top-level map, and graph-style
 //! nodes to walk from a category/tag/key to sounds and to similar sounds.
 
 use anyhow::{bail, Result};
-use sona_core::{
+use sonem_core::{
     db::Db,
     enrich, graph, index,
     query::{self, Filter, Sort},
@@ -14,40 +14,43 @@ use std::sync::{atomic::Ordering::Relaxed, Arc};
 const GUIDE: &str = include_str!("../../../AI_GUIDE.md");
 
 fn usage() -> &'static str {
-    "sona — Sona 2.0 sound library (AI-first CLI)
+    "sonem — Sonem sound library (AI-first CLI)
 
 LIBRARIES
-  sona add <folder>...            add libraries (any number of folders)
-  sona remove <id|name>           remove a library from the catalog (files untouched)
-  sona libs                       list libraries
-  sona index [--threads N] [--scan-only]
+  sonem add <folder>...            add libraries (any number of folders)
+  sonem remove <id|name>           remove a library from the catalog (files untouched)
+  sonem libs                       list libraries
+  sonem index [--threads N] [--scan-only] [--retry]
                                   scan + analyse audio (resumable; Ctrl+C safe)
-  sona enrich [--model M] [--max N] [--url U]
+                                  --retry also tries unreadable files again
+  sonem unreadable                list files that could not be analysed, with the reason
+  sonem doctor [--repair]         check the catalog, libraries and unfinished work
+  sonem enrich [--model M] [--max N] [--url U]
                                   one-time local-LLM descriptions/tags (Ollama)
-  sona export [dir]               write plain index files (MAP.md, sounds.tsv, hubs/*.md)
-  sona status                     progress of every stage
-  sona update [--check]           update Sona from GitHub releases
-  sona version
+  sonem export [dir]               write plain index files (MAP.md, sounds.tsv, hubs/*.md)
+  sonem status                     progress of every stage
+  sonem update [--check]           update Sonem from GitHub releases
+  sonem version
 
 CONTROL THE OPEN APP (no mouse needed)
-  sona app state | search <q> | filter <q> | clear | select <id> | next | prev
-  sona app play [id] | stop | pause | loop on|off | similar [id] | fav | reveal | index | add <folder>
+  sonem app state | search <q> | filter <q> | clear | select <id> | next | prev
+  sonem app play [id] | stop | pause | loop on|off | similar [id] | fav | reveal | index | add <folder>
 
 LOOKUP (what an AI should use)
-  sona guide                      how to use this tool, for agents
-  sona map                        everything in the catalog with counts
-  sona find <query> [--limit N] [--offset N] [--sort name|dur|bpm|key] [--json] [--paths]
-  sona node <id | tag:x | cat:X | inst:x | key:F# | note:F# | type:x | lib:x | folder:x>
-  sona similar <id> [--k N] [--aspect spectrum,timbre,pitch,amplitude] [--same-type]
-  sona facets <query>             counts per type/category/instrument/key/kind/tag for a query
-  sona tree [lib] [folder]        browse the folder tree one level at a time
-  sona path <id>...               absolute file paths (to hand to other tools)
-  sona tag <id> +tag -tag ...     add/remove user tags
-  sona fav <id> [off]
+  sonem guide                      how to use this tool, for agents
+  sonem map                        everything in the catalog with counts
+  sonem find <query> [--limit N] [--offset N] [--sort name|dur|bpm|key] [--json] [--paths]
+  sonem node <id | tag:x | cat:X | inst:x | key:F# | note:F# | type:x | lib:x | folder:x>
+  sonem similar <id> [--k N] [--aspect spectrum,timbre,pitch,amplitude] [--same-type]
+  sonem facets <query>             counts per type/category/instrument/key/kind/tag for a query
+  sonem tree [lib] [folder]        browse the folder tree one level at a time
+  sonem path <id>...               absolute file paths (to hand to other tools)
+  sonem tag <id> +tag -tag ...     add/remove user tags
+  sonem fav <id> [off]
 
 Query: words + filters, e.g.  rustle cloth type:sfx dur:<3
        type:tonal_sfx note:F#    is:loop inst:hi-hat bpm:120..130    key:Am type:music
-Data: $SONA_DATA or ./Data beside the executable."
+Data: $SONEM_DATA or ./Data beside the executable."
 }
 
 struct Args {
@@ -89,6 +92,10 @@ impl Args {
 }
 
 fn main() {
+    if index::pool::worker_main() {
+        return;
+    }
+    sonem_core::log_panics();
     if let Err(e) = run() {
         eprintln!("error: {e:#}");
         std::process::exit(1);
@@ -103,29 +110,29 @@ fn run() -> Result<()> {
     }
     let cmd = argv.remove(0);
     let a = Args::parse(argv);
-    let db_path = sona_core::default_db_path();
+    let db_path = sonem_core::default_db_path();
     match cmd.as_str() {
         "help" | "-h" | "--help" => println!("{}", usage()),
-        "version" | "--version" | "-V" => println!("sona {}", sona_core::update::CURRENT),
+        "version" | "--version" | "-V" => println!("sonem {}", sonem_core::update::CURRENT),
         "update" => {
-            use sona_core::update;
+            use sonem_core::update;
             update::cleanup();
             match update::check()? {
-                None => println!("Sona {} is the latest version", update::CURRENT),
+                None => println!("Sonem {} is the latest version", update::CURRENT),
                 Some(rel) if a.has("--check") => println!("update available: {} -> {}\n{}", update::CURRENT, rel.version, rel.notes),
                 Some(rel) => {
                     update::stage(&rel, |m| eprintln!("{m}"))?;
                     update::apply()?;
-                    println!("updated {} -> {} (restart Sona2 if it is open)", update::CURRENT, rel.version);
+                    println!("updated {} -> {} (restart Sonem if it is open)", update::CURRENT, rel.version);
                 }
             }
         }
         "app" => {
-            // Drive the open Sona2 window over its local control port.
+            // Drive the open Sonem window over its local control port.
             use std::io::{Read, Write};
-            let port = std::env::var("SONA_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(47820u16);
+            let port = std::env::var("SONEM_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(47820u16);
             let mut s = std::net::TcpStream::connect(("127.0.0.1", port))
-                .map_err(|_| anyhow::anyhow!("Sona2 is not running (no app on 127.0.0.1:{port}). Start Sona2.exe first."))?;
+                .map_err(|_| anyhow::anyhow!("Sonem is not running (no app on 127.0.0.1:{port}). Start SonemApp.exe first."))?;
             let line = if a.pos.is_empty() { "state".to_string() } else { a.pos.join(" ") };
             s.write_all(format!("{line}\n").as_bytes())?;
             let mut out = String::new();
@@ -142,7 +149,7 @@ fn run() -> Result<()> {
                 let id = db.add_library(std::path::Path::new(p))?;
                 println!("library {id}: {p}");
             }
-            println!("run `sona index` to scan and analyse");
+            println!("run `sonem index` to scan and analyse");
         }
         "remove" => {
             let db = Db::open(&db_path)?;
@@ -162,7 +169,7 @@ fn run() -> Result<()> {
                 let mut last = String::new();
                 while !p2.stop.load(Relaxed) {
                     std::thread::sleep(std::time::Duration::from_millis(1500));
-                    let st = p2.stage.lock().unwrap().clone();
+                    let st = p2.stage();
                     let line = format!("{st}: {}/{}", p2.done.load(Relaxed), p2.total.load(Relaxed));
                     if line != last && p2.running.load(Relaxed) {
                         eprintln!("{line}");
@@ -170,6 +177,9 @@ fn run() -> Result<()> {
                     }
                 }
             });
+            if a.has("--retry") {
+                println!("{} unreadable files queued again", index::retry_failed(&Db::open(&db_path)?)?);
+            }
             index::run(&db_path, a.num("--threads", 0), !a.has("--scan-only"), prog.clone(), |m| println!("{m}"))?;
             prog.stop.store(true, Relaxed);
         }
@@ -186,7 +196,7 @@ fn run() -> Result<()> {
         }
         "export" => {
             let db = Db::open(&db_path)?;
-            let dir = a.pos.first().map(std::path::PathBuf::from).unwrap_or_else(|| sona_core::data_dir().join("ai-index"));
+            let dir = a.pos.first().map(std::path::PathBuf::from).unwrap_or_else(|| sonem_core::data_dir().join("ai-index"));
             let n = graph::export(&db, &dir, a.num("--limit", 60))?;
             println!("exported {n} sounds to {}", dir.display());
         }
@@ -195,6 +205,21 @@ fn run() -> Result<()> {
             let (n, an, en) = db.counts()?;
             let failed: i64 = db.conn.query_row("SELECT COUNT(*) FROM sounds WHERE failed<>''", [], |r| r.get(0))?;
             println!("sounds {n}\nanalysed {an} ({failed} unreadable)\nai-described {en}\ndb {}", db_path.display());
+        }
+        "unreadable" | "failed" => {
+            let v = Db::open(&db_path)?.unreadable()?;
+            println!("{} unreadable", v.len());
+            for (id, why, path) in v {
+                println!("#{id} | {why} | {path}");
+            }
+        }
+        "doctor" => {
+            let db = Db::open(&db_path)?;
+            if a.has("--repair") {
+                db.repair()?;
+                println!("search index rebuilt");
+            }
+            print!("{}", db.doctor()?);
         }
         "map" => print!("{}", graph::map(&Db::open(&db_path)?)?),
         "find" | "search" | "q" => {
@@ -247,8 +272,8 @@ fn run() -> Result<()> {
             }
         }
         "tree" => {
-            // Folder tree, one level at a time: `sona tree` (libraries),
-            // `sona tree <lib>` (its top folders), `sona tree <lib> <folder/path>`.
+            // Folder tree, one level at a time: `sonem tree` (libraries),
+            // `sonem tree <lib>` (its top folders), `sonem tree <lib> <folder/path>`.
             let db = Db::open(&db_path)?;
             let tree = query::folder_tree(&db, &Filter::default())?;
             let lib = a.pos.first().map(String::as_str);
@@ -269,7 +294,7 @@ fn run() -> Result<()> {
                     for c in &node.children {
                         println!("  {}/  sounds={}  subfolders={}  files_here={}", c.name, c.sounds, c.children.len(), c.files);
                     }
-                    println!("list sounds: sona find lib:\"{}\" folder:\"{}\"", l.name, node.path);
+                    println!("list sounds: sonem find lib:\"{}\" folder:\"{}\"", l.name, node.path);
                 }
             }
         }

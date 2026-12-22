@@ -1,16 +1,16 @@
-# Sona 2.0 — guide for AI agents
+# Sonem — guide for AI agents
 
-Sona indexes the user's sound libraries (music, SFX, tonal SFX, ambience,
-voice) into one catalog. Use the `sona` CLI or the exported plain files.
+Sonem indexes the user's sound libraries (music, SFX, tonal SFX, ambience,
+voice) into one catalog. Use the `sonem` CLI or the exported plain files.
 Both are read-only lookups: no model runs, results come back in milliseconds.
 
 ## Fastest path
-1. `sona map` once per session: libraries, types, categories, instruments,
+1. `sonem map` once per session: libraries, types, categories, instruments,
    keys, pitched notes, tempo bands and top tags, each with counts.
-2. `sona find <query> --limit 20` to get candidates (one line each).
-3. `sona node <id>` for a full card: audio facts, tags with their source,
+2. `sonem find <query> --limit 20` to get candidates (one line each).
+3. `sonem node <id>` for a full card: audio facts, tags with their source,
    variations (other takes of the same sound), similar sounds.
-4. `sona path <id>...` for absolute paths to hand to an editor/DAW.
+4. `sonem path <id>...` for absolute paths to hand to an editor/DAW.
 
 ## Result line format
 `#id name.ext | type/CATEGORY/instrument kind | duration | key X | note X | NNbpm | tags | library:folder`
@@ -36,17 +36,17 @@ category and descriptions, ranked by relevance. Filters (AND-combined):
 | `-word` | exclude | `-indoor` |
 
 ## Hubs (graph nodes)
-`sona node tag:rustle`, `cat:FOOTSTEPS`, `inst:kick`, `key:F#`, `note:F#`,
+`sonem node tag:rustle`, `cat:FOOTSTEPS`, `inst:kick`, `key:F#`, `note:F#`,
 `type:tonal_sfx`, `lib:<name>`, `folder:<path>` print the count, the
 breakdown by type/category/instrument/key/library, related tags, folders and
 a sample of sounds. Walk hub -> sound -> similar/variations -> hub.
 
 ## Similar sounds
-`sona similar <id> --k 15 [--aspect pitch|spectrum|timbre|amplitude] [--same-type]`
+`sonem similar <id> --k 15 [--aspect pitch|spectrum|timbre|amplitude] [--same-type]`
 ranks by measured audio (spectrum, timbre, pitch, envelope), like Sononym.
 
 ## Without the CLI
-`sona export` writes `Data/ai-index/`: `MAP.md`, `sounds.tsv` (one row per
+`sonem export` writes `Data/ai-index/`: `MAP.md`, `sounds.tsv` (one row per
 sound, grep it) and `hubs/*.md` notes linked with [[wikilinks]].
 
 ## Confidence
@@ -54,16 +54,21 @@ Tags carry a source: `name`/`path` (from the file and folders), `meta`
 (embedded), `audio` (measured), `ai` (local LLM), `user`. Names and user
 tags are most reliable; `audio` drum guesses (kick/snare/hi-hat) on
 unlabelled hits are hints. BPM and key from file names are exact; detected
-ones carry a confidence in `sona node`.
+ones carry a confidence in `sonem node`.
+
+## When something looks wrong
+`sonem doctor` reports catalog health, offline libraries and unfinished work.
+`sonem unreadable` lists files that could not be analysed and why;
+`sonem index --retry` tries them again. `sonem index` always resumes.
 
 ## Driving the open app
-When the user has Sona2.exe open, `sona app <command>` controls that window
-through a local port (127.0.0.1:47820, `SONA_PORT` to change). Every
+When the user has SonemApp.exe open, `sonem app <command>` controls that window
+through a local port (127.0.0.1:47820, `SONEM_PORT` to change). Every
 command replies with what the window now shows (query, filters, result rows,
 selection, playback), so no screen reading is needed:
-`sona app search "rustle type:sfx"`, `sona app select 123` (auditions it),
-`sona app next`, `sona app similar`, `sona app stop`, `sona app state`,
-`sona app add "D:\SFX\NewPack"`, `sona app help`.
-`sona app update` checks GitHub for a new version; `sona app update now`
-installs a downloaded one and restarts the window. `sona update` updates
+`sonem app search "rustle type:sfx"`, `sonem app select 123` (auditions it),
+`sonem app next`, `sonem app similar`, `sonem app stop`, `sonem app state`,
+`sonem app add "D:\SFX\NewPack"`, `sonem app help`.
+`sonem app update` checks GitHub for a new version; `sonem app update now`
+installs a downloaded one and restarts the window. `sonem update` updates
 from the command line.

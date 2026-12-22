@@ -1,4 +1,4 @@
-"""Generate a small synthetic multi-library collection for Sona tests (stdlib only)."""
+"""Generate a small synthetic multi-library collection for Sonem tests (stdlib only)."""
 import math, random, struct, sys, wave, os
 
 SR = 44100

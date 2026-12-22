@@ -168,7 +168,7 @@ impl Db {
         }
         let conn = Connection::open(path).with_context(|| format!("open {}", path.display()))?;
         conn.busy_timeout(std::time::Duration::from_secs(30))?;
-        conn.execute_batch(SCHEMA)?;
+        conn.execute_batch(SCHEMA).with_context(|| format!("the catalog {} cannot be read", path.display()))?;
         Ok(Self { conn })
     }
 
@@ -181,10 +181,22 @@ impl Db {
             .with_context(|| format!("folder not found: {}", path.display()))?;
         anyhow::ensure!(path.is_dir(), "not a folder: {}", path.display());
         let p = clean_path(&path);
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| p.clone());
+        let base = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.clone());
+        // Library names are used as filters, so two "SFX" folders need to differ.
+        let taken = |n: &str| -> Result<bool> {
+            Ok(self.conn.query_row("SELECT COUNT(*) FROM libraries WHERE name=?1 COLLATE NOCASE AND path<>?2", params![n, p], |r| r.get::<_, i64>(0))? > 0)
+        };
+        let mut name = base.clone();
+        if taken(&name)? {
+            if let Some(up) = path.parent().and_then(|x| x.file_name()) {
+                name = format!("{base} ({})", up.to_string_lossy());
+            }
+        }
+        let mut n = 2;
+        while taken(&name)? {
+            name = format!("{base} {n}");
+            n += 1;
+        }
         self.conn.execute(
             "INSERT INTO libraries(path,name,added) VALUES(?1,?2,strftime('%s','now'))
              ON CONFLICT(path) DO NOTHING",
@@ -281,6 +293,46 @@ impl Db {
             .query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(v)
+    }
+
+    /// Files that could not be analysed: (id, reason, path).
+    pub fn unreadable(&self) -> Result<Vec<(i64, String, String)>> {
+        let mut st = self.conn.prepare("SELECT id, failed, path FROM sounds WHERE failed<>'' ORDER BY failed, path")?;
+        let v = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(v)
+    }
+
+    /// Health report: catalog integrity, offline libraries, unfinished work.
+    pub fn doctor(&self) -> Result<String> {
+        use std::fmt::Write;
+        let mut o = String::new();
+        let ok: String = self.conn.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
+        let _ = writeln!(o, "catalog: {ok}");
+        let fts = self.conn.execute("INSERT INTO fts(fts, rank) VALUES('integrity-check', 1)", []);
+        let _ = writeln!(o, "search index: {}", fts.map(|_| "ok".to_string()).unwrap_or_else(|e| format!("damaged ({e}); fix: sonem doctor --repair")));
+        for l in self.libraries()? {
+            let state = if Path::new(&l.path).is_dir() { "online" } else { "OFFLINE" };
+            let _ = writeln!(o, "library {}: {state}, {} sounds, {} analysed, {}", l.name, l.sounds, l.analyzed, l.path);
+        }
+        let pending: i64 = self.conn.query_row("SELECT COUNT(*) FROM sounds WHERE analyzed<?1", [crate::ANALYSIS_VERSION], |r| r.get(0))?;
+        let _ = writeln!(o, "waiting for analysis: {pending}{}", if pending > 0 { "  (run: sonem index)" } else { "" });
+        let mut st = self.conn.prepare("SELECT failed, COUNT(*) FROM sounds WHERE failed<>'' GROUP BY failed ORDER BY 2 DESC LIMIT 20")?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        for r in rows {
+            let (why, n) = r?;
+            let _ = writeln!(o, "unreadable: {n} x {why}");
+        }
+        let crash = crate::data_dir().join("crash.log");
+        if crash.exists() {
+            let _ = writeln!(o, "crash log: {}", crash.display());
+        }
+        Ok(o)
+    }
+
+    /// Rebuild the full-text index from the catalog rows.
+    pub fn repair(&self) -> Result<()> {
+        self.conn.execute_batch("INSERT INTO fts(fts) VALUES('rebuild'); REINDEX; PRAGMA optimize;")?;
+        Ok(())
     }
 
     pub fn counts(&self) -> Result<(i64, i64, i64)> {

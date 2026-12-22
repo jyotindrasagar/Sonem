@@ -1,11 +1,14 @@
 //! Background query thread: the UI never waits on SQLite.
 
-use sona_core::{
+use sonem_core::{
     db::{Db, Library, Sound},
     query::{self, Filter, Sort},
     similar::{Aspects, Index},
 };
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{
+    mpsc::{channel, Receiver, Sender},
+    Arc, Mutex,
+};
 
 pub enum Req {
     Search { gen: u64, filter: Filter, sort: Sort, limit: usize },
@@ -27,14 +30,17 @@ pub struct Resp {
 
 pub const FACETS: &[&str] = &["domain", "category", "instrument", "kind", "key", "lib", "tag"];
 
-pub fn spawn(ctx: eframe::egui::Context) -> (Sender<Req>, Receiver<Resp>) {
+pub type Log = Arc<Mutex<Vec<String>>>;
+
+pub fn spawn(ctx: eframe::egui::Context, log: Log) -> (Sender<Req>, Receiver<Resp>) {
     let (tx, rx) = channel::<Req>();
     let (otx, orx) = channel::<Resp>();
     std::thread::spawn(move || {
         let db = match Db::open_default() {
             Ok(d) => d,
             Err(e) => {
-                eprintln!("db: {e:#}");
+                log.lock().unwrap().push(format!("{e:#}"));
+                ctx.request_repaint();
                 return;
             }
         };
@@ -45,23 +51,43 @@ pub fn spawn(ctx: eframe::egui::Context) -> (Sender<Req>, Receiver<Resp>) {
                 match (&req, &next) {
                     (Req::Search { .. }, Req::Search { .. }) | (Req::Similar { .. }, Req::Search { .. }) => req = next,
                     _ => {
-                        handle(&db, &mut index, req, &otx);
+                        safe(&db, &mut index, req, &otx, &log);
                         req = next;
                     }
                 }
             }
-            handle(&db, &mut index, req, &otx);
+            safe(&db, &mut index, req, &otx, &log);
             ctx.request_repaint();
         }
     });
     (tx, orx)
 }
 
-fn handle(db: &Db, index: &mut Option<Index>, req: Req, out: &Sender<Resp>) {
+/// A failing query is reported and answered with an empty list; it must not
+/// take the query thread (and with it the whole search) down.
+fn safe(db: &Db, index: &mut Option<Index>, req: Req, out: &Sender<Resp>, log: &Log) {
+    let gen = match &req {
+        Req::Search { gen, .. } | Req::Similar { gen, .. } => Some(*gen),
+        _ => None,
+    };
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(db, index, req, out)));
+    let msg = match r {
+        Ok(Ok(())) => return,
+        Ok(Err(e)) => format!("{e:#}"),
+        Err(_) => "internal error in search (see crash.log)".to_string(),
+    };
+    log.lock().unwrap_or_else(|e| e.into_inner()).push(msg);
+    if let Some(gen) = gen {
+        let libs = db.libraries().unwrap_or_default();
+        let _ = out.send(Resp { gen, rows: vec![], total: 0, facets: vec![], libs, title: None, tree: vec![] });
+    }
+}
+
+fn handle(db: &Db, index: &mut Option<Index>, req: Req, out: &Sender<Resp>) -> anyhow::Result<()> {
     match req {
         Req::Search { gen, filter, sort, limit } => {
-            let rows = query::search(db, &filter, sort, limit, 0).unwrap_or_default();
-            let total = query::count(db, &filter).unwrap_or(0);
+            let rows = query::search(db, &filter, sort, limit, 0)?;
+            let total = query::count(db, &filter)?;
             let facets = FACETS
                 .iter()
                 .map(|f| (*f, query::facet(db, &filter, f, if *f == "tag" { 60 } else { 80 }).unwrap_or_default()))
@@ -92,11 +118,12 @@ fn handle(db: &Db, index: &mut Option<Index>, req: Req, out: &Sender<Resp>) {
             let _ = out.send(Resp { gen, rows, total, facets: vec![], libs: db.libraries().unwrap_or_default(), title: Some(format!("Similar to {name}")), tree: vec![] });
         }
         Req::Fav(id, on) => {
-            let _ = db.set_favorite(id, on);
+            db.set_favorite(id, on)?;
         }
         Req::Tags(id, add, rm) => {
-            let _ = db.edit_tags(id, &add, &rm);
+            db.edit_tags(id, &add, &rm)?;
         }
         Req::ReloadIndex => *index = None,
     }
+    Ok(())
 }

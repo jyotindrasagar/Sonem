@@ -4,9 +4,10 @@
 use crate::analyze::{fold_bpm, snap_bpm_to_length, Analysis};
 use crate::music::{self, key_label};
 use crate::taxonomy::{lookup, tokenize};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct Labels {
     pub domain: String,
     pub category: String,
@@ -17,7 +18,7 @@ pub struct Labels {
     pub bpm_conf: f64,
     pub key: String,
     pub key_conf: f64,
-    pub tags: Vec<(String, &'static str, f64)>,
+    pub tags: Vec<(String, String, f64)>,
 }
 
 struct Votes {
@@ -52,7 +53,11 @@ pub fn classify(lib_name: &str, folder: &str, name: &str, meta: &str, duration: 
     for (i, seg) in segs.iter().rev().enumerate() {
         sources.push((seg.to_string(), (0.8 - 0.12 * i as f64).max(0.35), "path"));
     }
-    sources.push((lib_name.to_string(), 0.3, "path"));
+    // A library called "Music & Sfx" says nothing about any one file in it.
+    let doms: std::collections::HashSet<_> = tokenize(lib_name).iter().filter_map(|t| lookup(t)).filter_map(|e| e.domain.as_deref()).collect();
+    if doms.len() < 2 {
+        sources.push((lib_name.to_string(), 0.3, "path"));
+    }
     if !meta.is_empty() {
         sources.push((meta.to_string(), 0.7, "meta"));
     }
@@ -157,7 +162,7 @@ pub fn classify(lib_name: &str, folder: &str, name: &str, meta: &str, duration: 
     // ---- instrument & category --------------------------------------------------------------
     let best = |m: &HashMap<String, f64>| {
         m.iter()
-            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap().then(b.0.cmp(a.0)))
+            .max_by(|a, b| a.1.total_cmp(b.1).then(b.0.cmp(a.0)))
             .map(|(k, s)| (k.clone(), *s))
     };
     if let Some((i, _)) = best(&v.inst) {
@@ -168,7 +173,7 @@ pub fn classify(lib_name: &str, folder: &str, name: &str, meta: &str, duration: 
     }
     // Second-best category becomes a subcategory hint.
     let mut cats: Vec<_> = v.cats.iter().collect();
-    cats.sort_by(|a, b| b.1.partial_cmp(a.1).unwrap());
+    cats.sort_by(|a, b| b.1.total_cmp(a.1).then(a.0.cmp(b.0)));
     if cats.len() > 1 {
         l.subcategory = cats[1].0.clone();
     }
@@ -241,7 +246,7 @@ pub fn classify(lib_name: &str, folder: &str, name: &str, meta: &str, duration: 
                         l.bpm_conf = (a.bpm_conf + 0.4).min(1.0);
                     }
                 }
-                if l.bpm.is_none() && a.bpm_conf > 0.2 {
+                if l.bpm.is_none() && folded > 0.0 && a.bpm_conf > 0.2 {
                     l.bpm = Some(folded);
                     l.bpm_conf = a.bpm_conf;
                 }
@@ -266,8 +271,8 @@ pub fn classify(lib_name: &str, folder: &str, name: &str, meta: &str, duration: 
         }
     }
 
-    let mut tags: Vec<_> = v.tags.into_iter().map(|(t, (s, c))| (t, s, (c * 100.0).round() / 100.0)).collect();
-    tags.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap().then(a.0.cmp(&b.0)));
+    let mut tags: Vec<_> = v.tags.into_iter().map(|(t, (s, c))| (t, s.to_string(), (c * 100.0).round() / 100.0)).collect();
+    tags.sort_by(|a, b| b.2.total_cmp(&a.2).then(a.0.cmp(&b.0)));
     l.tags = tags;
     l
 }
@@ -300,6 +305,10 @@ mod tests {
         assert_eq!(l.bpm, Some(140.0));
         let l = classify("Foley", "Footsteps/Gravel", "Footsteps_Gravel_Walk_03", "", 4.0, None);
         assert_eq!(l.category, "FOOTSTEPS");
+        let l = classify("Music & Sfx", "Bundle/Key of F#_Gb/2. Textures", "13 Before The Storm - MIN F#_Gb", "", 60.0, None);
+        assert_eq!((l.instrument.as_str(), l.key.as_str()), ("", "F# minor"));
+        assert!(l.tags.iter().all(|t| t.0 != "music" && t.0 != "sfx"));
+        let l = classify("Foley", "Footsteps/Gravel", "Footsteps_Gravel_Walk_03", "", 4.0, None);
         assert_eq!(l.domain, "sfx");
         assert_eq!(group_key("a", "Footsteps_Gravel_Walk_03"), "a/footsteps_gravel_walk");
     }

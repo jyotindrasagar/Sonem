@@ -15,7 +15,7 @@ pub struct Cmd {
 }
 
 pub fn port() -> u16 {
-    std::env::var("SONA_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(DEFAULT_PORT)
+    std::env::var("SONEM_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(DEFAULT_PORT)
 }
 
 pub fn spawn(ctx: eframe::egui::Context) -> Receiver<Cmd> {
@@ -51,7 +51,7 @@ pub fn spawn(ctx: eframe::egui::Context) -> Receiver<Cmd> {
 
 pub const HELP: &str = "app commands:
   state                      what the window shows (query, filters, results, selection, playback)
-  search <query>             replace the search (same syntax as `sona find`)
+  search <query>             replace the search (same syntax as `sonem find`)
   filter <query>             add filters/words to the current search
   clear                      clear search and all filters
   select <id> | next | prev  select a sound (searches for it if not listed)
@@ -60,5 +60,6 @@ pub const HELP: &str = "app commands:
   similar [id]               list sounds similar to the selection
   fav [off]                  star the selection
   reveal                     show the selection in Explorer
-  index                      scan and analyse libraries now
+  index [retry]              scan and analyse libraries now (retry: also unreadable files)
+  pause-index                pause; index continues where it stopped
   add <folder>               add a library folder and index it";

@@ -1,5 +1,5 @@
-﻿#![windows_subsystem = "windows"]
-//! Sona 2.0 desktop app: stacked facet filters across every library,
+#![windows_subsystem = "windows"]
+//! Sonem desktop app: stacked facet filters across every library,
 //! instant search, waveform preview and native drag-out to any app.
 
 mod control;
@@ -10,7 +10,7 @@ mod worker;
 use eframe::egui::{self, Color32, RichText, Sense, Stroke, Vec2};
 use egui_extras::{Column, TableBuilder};
 use player::Player;
-use sona_core::{
+use sonem_core::{
     db::Sound,
     decode, enrich, index,
     query::{Filter, Sort},
@@ -27,16 +27,20 @@ const PANEL: Color32 = Color32::from_rgb(15, 23, 34);
 const DIM: Color32 = Color32::from_rgb(130, 146, 166);
 
 fn main() -> eframe::Result<()> {
+    if index::pool::worker_main() {
+        return Ok(());
+    }
+    sonem_core::log_panics();
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Sona 2")
+            .with_title("Sonem")
             .with_inner_size([1280.0, 780.0])
             .with_min_inner_size([760.0, 420.0])
             .with_drag_and_drop(true),
         vsync: true,
         ..Default::default()
     };
-    eframe::run_native("Sona 2", opts, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+    eframe::run_native("Sonem", opts, Box::new(|cc| Ok(Box::new(App::new(cc)))))
 }
 
 #[derive(Default, Clone, PartialEq)]
@@ -76,11 +80,13 @@ struct App {
     autoplay: bool,
     wave: Option<Wave>,
     wave_rx: mpsc::Receiver<Wave>,
-    wave_tx: mpsc::Sender<Wave>,
+    wave_tx: mpsc::Sender<(i64, PathBuf)>,
+    /// Small direct reads (stored waveform); opened once.
+    db: Option<sonem_core::Db>,
     prog: Arc<index::Progress>,
     log: Arc<std::sync::Mutex<Vec<String>>>,
     ai_model: String,
-    ai_models: Vec<String>,
+    ai_models: Arc<std::sync::Mutex<Vec<String>>>,
     use_ai: bool,
     last_refresh: Instant,
     pending_drag: Option<PathBuf>,
@@ -111,9 +117,9 @@ fn sort_key(s: Sort) -> SortKey {
 
 impl App {
     /// Check GitHub for a newer release and download it in the background.
-    /// It is installed when the user clicks Restart, or when Sona closes.
+    /// It is installed when the user clicks Restart, or when Sonem closes.
     fn check_update(&self, ctx: &egui::Context) {
-        use sona_core::update;
+        use sonem_core::update;
         if matches!(*self.upd.lock().unwrap(), Upd::Checking | Upd::Downloading(_) | Upd::Ready(_)) {
             return;
         }
@@ -138,10 +144,10 @@ impl App {
     }
 
     fn restart_into_update(&self, ctx: &egui::Context) {
-        use sona_core::update;
+        use sonem_core::update;
         match update::apply() {
             Ok(_) => {
-                let _ = update::relaunch("Sona2.exe");
+                let _ = update::relaunch("SonemApp.exe");
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             Err(e) => *self.upd.lock().unwrap() = Upd::Failed(format!("{e:#}")),
@@ -149,12 +155,19 @@ impl App {
     }
 
     fn new(cc: &eframe::CreationContext) -> Self {
-        sona_core::update::cleanup();
+        sonem_core::update::cleanup();
         style(&cc.egui_ctx);
-        let (tx, rx) = worker::spawn(cc.egui_ctx.clone());
-        let (wave_tx, wave_rx) = mpsc::channel();
-        let ai_models = enrich::models(enrich::DEFAULT_URL).unwrap_or_default();
-        let app = Self {
+        let log: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        let (tx, rx) = worker::spawn(cc.egui_ctx.clone(), log.clone());
+        let (wave_tx, wave_rx) = wave_thread(cc.egui_ctx.clone());
+        // Asking Ollama can take seconds when it is not running: never on the UI thread.
+        let ai_models: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        let m = ai_models.clone();
+        std::thread::spawn(move || {
+            let found = enrich::models(enrich::DEFAULT_URL).unwrap_or_default();
+            *m.lock().unwrap() = found;
+        });
+        let mut app = Self {
             tx,
             rx,
             gen: 0,
@@ -170,9 +183,10 @@ impl App {
             wave: None,
             wave_rx,
             wave_tx,
+            db: sonem_core::Db::open_default().ok(),
             prog: Arc::new(index::Progress::default()),
-            log: Default::default(),
-            ai_model: ai_models.first().cloned().unwrap_or_default(),
+            log,
+            ai_model: String::new(),
             use_ai: false,
             ai_models,
             last_refresh: Instant::now(),
@@ -184,8 +198,12 @@ impl App {
             pending_select: None,
             upd: Arc::new(std::sync::Mutex::new(Upd::Idle)),
         };
-        if std::env::var("SONA_NO_UPDATE").is_err() {
+        if std::env::var("SONEM_NO_UPDATE").is_err() {
             app.check_update(&cc.egui_ctx);
+        }
+        // Closed, crashed or lost power while indexing: carry on by itself.
+        if app.db.as_ref().is_some_and(|db| index::pending(db) > 0) {
+            app.start_index(&cc.egui_ctx);
         }
         app
     }
@@ -244,14 +262,9 @@ impl App {
             return;
         }
         // Stored overview first (instant), full-resolution in the background.
-        let peaks = sona_core::Db::open_default().ok().and_then(|db| db.peaks(s.id).ok().flatten()).unwrap_or_default();
+        let peaks = self.db.as_ref().and_then(|db| db.peaks(s.id).ok().flatten()).unwrap_or_default();
         self.wave = Some(Wave { id: s.id, peaks, hires: false });
-        let (id, path, tx) = (s.id, PathBuf::from(&s.path), self.wave_tx.clone());
-        std::thread::spawn(move || {
-            if let Ok(d) = decode::decode_mono(&path, 8000, 900.0) {
-                let _ = tx.send(Wave { id, peaks: decode::overview(&d.samples, 1400), hires: true });
-            }
-        });
+        let _ = self.wave_tx.send((s.id, PathBuf::from(&s.path)));
     }
 
     fn start_index(&mut self, ctx: &egui::Context) {
@@ -265,7 +278,7 @@ impl App {
         let ctx = ctx.clone();
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let path = sona_core::default_db_path();
+            let path = sonem_core::default_db_path();
             let l = log.clone();
             let r = index::run(&path, 0, true, prog.clone(), move |m| l.lock().unwrap().push(m));
             if let Err(e) = r {
@@ -273,7 +286,7 @@ impl App {
             }
             if use_ai && !model.is_empty() && !prog.stopped() {
                 prog.running.store(true, Relaxed);
-                if let Ok(db) = sona_core::Db::open(&path) {
+                if let Ok(db) = sonem_core::Db::open(&path) {
                     let l = log.clone();
                     let r = enrich::run(&db, enrich::DEFAULT_URL, &model, usize::MAX, &prog, move |m| l.lock().unwrap().push(m));
                     if let Err(e) = r {
@@ -281,7 +294,7 @@ impl App {
                     }
                 }
                 prog.running.store(false, Relaxed);
-                *prog.stage.lock().unwrap() = "Up to date".into();
+                *prog.stage.lock().unwrap() = if prog.stopped() { "Paused".into() } else { "Up to date".into() };
             }
             let _ = tx.send(Req::ReloadIndex);
             ctx.request_repaint();
@@ -307,15 +320,18 @@ impl App {
         if let Some(t) = &self.data.title { o.push_str(&format!("view: {t}\n")); }
         o.push_str(&format!("results: {}\n", self.data.total));
         match self.selected() {
-            Some(s) => o.push_str(&format!("selected: {}\n  path: {}\n", sona_core::graph::row(s), s.path)),
+            Some(s) => o.push_str(&format!("selected: {}\n  path: {}\n", sonem_core::graph::row(s), s.path)),
             None => o.push_str("selected: none\n"),
         }
         o.push_str(&format!("playing: {}{}\n", self.player.playing(), self.player.position().map(|p| format!(" at {p:.1}s")).unwrap_or_default()));
+        if let Some(m) = self.log.lock().unwrap().last() {
+            o.push_str(&format!("last message: {m}\n"));
+        }
         if self.prog.running.load(Relaxed) {
-            o.push_str(&format!("indexing: {} {}/{}\n", self.prog.stage.lock().unwrap(), self.prog.done.load(Relaxed), self.prog.total.load(Relaxed)));
+            o.push_str(&format!("indexing: {} {}/{}\n", self.prog.stage(), self.prog.done.load(Relaxed), self.prog.total.load(Relaxed)));
         }
         for s in self.data.rows.iter().take(25) {
-            o.push_str(&sona_core::graph::row(s));
+            o.push_str(&sonem_core::graph::row(s));
             o.push('\n');
         }
         if self.data.rows.len() > 25 { o.push_str(&format!("... {} more\n", self.data.total - 25)); }
@@ -386,13 +402,20 @@ impl App {
                     let _ = std::process::Command::new("explorer").arg(format!("/select,{}", s.path)).spawn();
                 }
             }
-            "index" => { self.start_index(ctx); reply = Some("indexing started".into()); }
-            "version" => reply = Some(format!("Sona {}", sona_core::update::CURRENT)),
+            "index" => {
+                if arg == "retry" {
+                    if let Some(Err(e)) = self.db.as_ref().map(index::retry_failed) { self.log.lock().unwrap().push(format!("{e:#}")); }
+                }
+                self.start_index(ctx);
+                reply = Some("indexing started".into());
+            }
+            "pause-index" => { self.prog.stop.store(true, Relaxed); reply = Some("indexing paused; `index` continues".into()); }
+            "version" => reply = Some(format!("Sonem {}", sonem_core::update::CURRENT)),
             "update" => {
                 let st = self.upd.lock().unwrap().clone();
                 match st {
                     Upd::Ready(v) if arg == "now" => { reply = Some(format!("installing {v} and restarting")); self.restart_into_update(ctx); }
-                    Upd::Ready(v) => reply = Some(format!("update {v} downloaded; `sona app update now` installs and restarts")),
+                    Upd::Ready(v) => reply = Some(format!("update {v} downloaded; `sonem app update now` installs and restarts")),
                     _ => { self.check_update(ctx); reply = Some("checking GitHub for updates".into()); }
                 }
             }
@@ -413,7 +436,7 @@ impl App {
         if folders.is_empty() {
             return;
         }
-        if let Ok(db) = sona_core::Db::open_default() {
+        if let Ok(db) = sonem_core::Db::open_default() {
             for f in folders {
                 let dir = if f.is_dir() { f } else { f.parent().map(PathBuf::from).unwrap_or(f) };
                 if let Err(e) = db.add_library(&dir) {
@@ -424,6 +447,42 @@ impl App {
         self.start_index(ctx);
         self.request(true);
     }
+}
+
+/// One thread draws waveforms, newest selection first: holding an arrow key
+/// over a thousand files must not start a thousand decodes.
+fn wave_thread(ctx: egui::Context) -> (mpsc::Sender<(i64, PathBuf)>, mpsc::Receiver<Wave>) {
+    let (tx, rx) = mpsc::channel::<(i64, PathBuf)>();
+    let (otx, orx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut next: Option<(i64, PathBuf)> = None;
+        loop {
+            let mut job = match next.take() {
+                Some(j) => j,
+                None => match rx.recv() {
+                    Ok(j) => j,
+                    Err(_) => return,
+                },
+            };
+            while let Ok(j) = rx.try_recv() {
+                job = j;
+            }
+            let newer = std::cell::RefCell::new(None);
+            let cancelled = || {
+                if let Ok(j) = rx.try_recv() {
+                    *newer.borrow_mut() = Some(j);
+                }
+                newer.borrow().is_some()
+            };
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decode::waveform(&job.1, 1400, &cancelled)));
+            if let Ok(Ok(peaks)) = r {
+                let _ = otx.send(Wave { id: job.0, peaks, hires: true });
+                ctx.request_repaint();
+            }
+            next = newer.into_inner();
+        }
+    });
+    (tx, orx)
 }
 
 fn style(ctx: &egui::Context) {
@@ -506,14 +565,14 @@ fn facet_list(ui: &mut egui::Ui, title: &str, values: &[(String, i64)], selected
 }
 
 /// One collapsible folder row: "Name  sounds · N folders".
-fn folder_node(ui: &mut egui::Ui, n: &sona_core::query::FolderNode, fc: &mut Facets, is_lib: bool) {
+fn folder_node(ui: &mut egui::Ui, n: &sonem_core::query::FolderNode, fc: &mut Facets, is_lib: bool) {
     let sel = !is_lib && fc.folder.as_deref() == Some(n.path.as_str()) && fc.lib.contains(&n.lib);
     let label = if n.children.is_empty() {
         format!("{}  {}", n.name, n.sounds)
     } else {
         format!("{}  {} · {} folders", n.name, n.sounds, n.children.len())
     };
-    let mut pick = |fc: &mut Facets| {
+    let pick = |fc: &mut Facets| {
         fc.lib = std::iter::once(n.lib.clone()).collect();
         fc.folder = if is_lib { None } else { Some(n.path.clone()) };
     };
@@ -543,9 +602,9 @@ fn folder_node(ui: &mut egui::Ui, n: &sona_core::query::FolderNode, fc: &mut Fac
 
 impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        // A downloaded update is installed when Sona closes; next launch runs it.
+        // A downloaded update is installed when Sonem closes; next launch runs it.
         if matches!(*self.upd.lock().unwrap(), Upd::Ready(_)) {
-            let _ = sona_core::update::apply();
+            let _ = sonem_core::update::apply();
         }
     }
 
@@ -588,7 +647,8 @@ impl eframe::App for App {
         if indexing {
             ctx.request_repaint_after(Duration::from_millis(500));
             // New files appear while scanning/analysing.
-            if self.last_refresh.elapsed() > Duration::from_secs(3) {
+            // Not while a list of similar sounds is shown, nor before the last answer came.
+            if self.last_refresh.elapsed() > Duration::from_secs(4) && self.data.title.is_none() && self.data.gen == self.gen {
                 self.last_refresh = Instant::now();
                 self.request(true);
             }
@@ -635,8 +695,8 @@ impl eframe::App for App {
         // ---- top bar ---------------------------------------------------------------
         egui::TopBottomPanel::top("top").frame(egui::Frame::none().fill(BG).inner_margin(egui::Margin::symmetric(10.0, 7.0))).show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Sona").color(MINT).strong().size(16.0))
-                    .on_hover_text(format!("Sona {}", sona_core::update::CURRENT));
+                ui.label(RichText::new("Sonem").color(MINT).strong().size(16.0))
+                    .on_hover_text(format!("Sonem {}", sonem_core::update::CURRENT));
                 let upd = self.upd.lock().unwrap().clone();
                 match upd {
                     Upd::Ready(v) => {
@@ -697,22 +757,28 @@ impl eframe::App for App {
                 ui.menu_button("AI", |ui| {
                     ui.label("One-time descriptions and tags from a local model (Ollama). Runs only while indexing.");
                     ui.checkbox(&mut self.use_ai, "Describe sounds with local AI after analysis");
-                    if self.ai_models.is_empty() {
+                    let models = self.ai_models.lock().unwrap().clone();
+                    if self.ai_model.is_empty() {
+                        self.ai_model = models.first().cloned().unwrap_or_default();
+                    }
+                    if models.is_empty() {
                         ui.colored_label(DIM, "Ollama not reachable or no models installed.");
                     }
-                    for m in self.ai_models.clone() {
+                    for m in models {
                         ui.radio_value(&mut self.ai_model, m.clone(), m);
                     }
                 });
             });
             if indexing || !self.log.lock().unwrap().is_empty() {
                 ui.horizontal(|ui| {
-                    let stage = self.prog.stage.lock().unwrap().clone();
+                    let stage = self.prog.stage();
                     let (d, t) = (self.prog.done.load(Relaxed), self.prog.total.load(Relaxed));
                     if indexing {
                         let frac = if t > 0 { d as f32 / t as f32 } else { 0.0 };
+                        let bad = self.prog.failed.load(Relaxed);
+                        let bad = if bad > 0 { format!("  ({bad} unreadable)") } else { String::new() };
                         ui.add(egui::ProgressBar::new(frac).desired_width(220.0).desired_height(10.0));
-                        ui.label(RichText::new(format!("{stage}  {d}/{t}  {}", self.prog.current.lock().unwrap())).small().color(DIM));
+                        ui.label(RichText::new(format!("{stage}  {d}/{t}{bad}  {}", self.prog.current())).small().color(DIM));
                     } else if let Some(last) = self.log.lock().unwrap().last() {
                         ui.label(RichText::new(format!("{stage} · {last}")).small().color(DIM));
                     }
@@ -803,7 +869,7 @@ impl eframe::App for App {
                     .collect();
                 if libs.is_empty() {
                     ui.add_space(8.0);
-                    ui.label(RichText::new("No libraries yet.\nClick “Add folders” or drop folders here.\nAdd all your libraries at once; Sona searches across every one.").color(DIM));
+                    ui.label(RichText::new("No libraries yet.\nClick “Add folders” or drop folders here.\nAdd all your libraries at once; Sonem searches across every one.").color(DIM));
                 }
                 facet_list(ui, "LIBRARIES", &libs, &mut fc.lib, |s| s.to_string(), 100);
                 facet_list(ui, "TYPE", &get("domain"), &mut fc.domain, |s| domain_label(s).to_string(), 10);
@@ -904,8 +970,9 @@ impl eframe::App for App {
             let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 58.0), Sense::click_and_drag());
             let painter = ui.painter_at(rect);
             painter.rect_filled(rect, 4.0, Color32::from_rgb(14, 22, 32));
-            if let Some(w) = &self.wave {
-                let n = w.peaks.len().max(1);
+            // A sound that is not analysed yet has no stored waveform: draw nothing.
+            if let Some(w) = self.wave.as_ref().filter(|w| !w.peaks.is_empty()) {
+                let n = w.peaks.len();
                 let mid = rect.center().y;
                 let cols = rect.width() as usize;
                 let pos = self.player.position();

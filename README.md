@@ -1,4 +1,4 @@
-# Sona 2.0
+# Sonem
 
 Sound library browser and indexer for film, game and music work, written
 entirely in Rust. Add every library at once, let it index (resumable), then
@@ -17,28 +17,43 @@ search and filter across all of them, or let an AI do it.
 - **Filters that stack**: type, category, instrument, kind (loop / one-shot),
   key, BPM range, length, tonal / noisy, library, folder, tags, favourites,
   each with live counts.
-- **AI-first access**: the `sona` CLI prints compact one-line rows, a map of
-  the catalog and graph-style hub nodes; `sona export` writes plain
+- **AI-first access**: the `sonem` CLI prints compact one-line rows, a map of
+  the catalog and graph-style hub nodes; `sonem export` writes plain
   `MAP.md`, `sounds.tsv` and linked `hubs/*.md`. See [AI_GUIDE.md](AI_GUIDE.md).
-- **Remote control**: `sona app ...` drives the open window over a local port.
+- **Remote control**: `sonem app ...` drives the open window over a local port.
 - **Drag out** any row into Premiere, a DAW or Explorer with a small native
   drag image (shell-composited: no lag or wobble).
 
 ## Use
 
 ```
-Sona2.exe                         desktop app (drop folders on it, or "+ Add folders")
-sona add "D:\SFX" "E:\Music Libs" add libraries
-sona index                        scan + analyse (Ctrl+C safe, resumes)
-sona enrich --model qwen3.5:9b-128k   optional one-time AI descriptions
-sona find rustle cloth type:sfx dur:<3
-sona find type:tonal_sfx key:F#
-sona find inst:hi-hat is:loop bpm:118..126
-sona node 123 | sona similar 123 | sona map | sona export
-sona app search "whoosh -reverse" | sona app select 123 | sona app state
+SonemApp.exe                         desktop app (drop folders on it, or "+ Add folders")
+sonem add "D:\SFX" "E:\Music Libs" add libraries
+sonem index                        scan + analyse (Ctrl+C safe, resumes)
+sonem enrich --model qwen3.5:9b-128k   optional one-time AI descriptions
+sonem doctor                       health check; `sonem unreadable` lists bad files
+sonem find rustle cloth type:sfx dur:<3
+sonem find type:tonal_sfx key:F#
+sonem find inst:hi-hat is:loop bpm:118..126
+sonem node 123 | sonem similar 123 | sonem map | sonem export
+sonem app search "whoosh -reverse" | sonem app select 123 | sonem app state
 ```
 
-Data lives in `Data\` beside the executables (`SONA_DATA` overrides), so the
+## Loading that a bad file cannot stop
+
+Loading runs in stages (`crates/sonem-core/src/index/`): `scan` finds and
+labels files, `pool` measures them in separate worker processes, `store` saves
+results every second or two.
+
+- A file that hangs is given up after 90 s (`SONEM_FILE_TIMEOUT`); one that
+  crashes the decoder only takes its own worker down. Both are listed by
+  `sonem unreadable`, and `sonem index --retry` tries them again.
+- Pause, crash or power cut: the next run continues where it stopped.
+- Offline drives and unreadable folders never delete catalog records.
+- Workers run at below-normal priority and leave two cores free.
+- Panics are written to `Data\crash.log`.
+
+Data lives in `Data\` beside the executables (`SONEM_DATA` overrides), so the
 app and the CLI share one catalog. Source files are only read, never changed.
 
 ## Build
@@ -48,9 +63,9 @@ on PATH:
 
 ```
 cargo build --release
-cargo test -p sona-core
+cargo test --workspace             # includes the broken-file tests
 python -I tests/make_fixtures.py <dir>   # synthetic test library
 ```
 
-Crates: `sona-core` (index, analysis, query, graph, enrich), `sona-cli`
-(`sona.exe`), `sona-app` (`Sona2.exe`, egui).
+Crates: `sonem-core` (index, analysis, query, graph, enrich), `sonem-cli`
+(`sonem.exe`), `sonem-app` (`SonemApp.exe`, egui).

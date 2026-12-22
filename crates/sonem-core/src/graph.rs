@@ -73,7 +73,7 @@ fn join_pairs(v: &[(String, i64)]) -> String {
 pub fn map(db: &Db) -> Result<String> {
     let mut o = String::new();
     let (n, a, e) = db.counts()?;
-    let _ = writeln!(o, "SONA MAP  sounds={n} analysed={a} ai_described={e}");
+    let _ = writeln!(o, "SONEM MAP  sounds={n} analysed={a} ai_described={e}");
     let _ = writeln!(o, "\n[libraries] lib:<name>");
     for l in db.libraries()? {
         let _ = writeln!(o, "  {} id={} sounds={} analysed={} path={}", l.name, l.id, l.sounds, l.analyzed, l.path);
@@ -221,8 +221,8 @@ pub fn cached_similar(db: &Db, id: i64, k: usize) -> Result<Vec<(i64, f32)>> {
     Ok(res.into_iter().take(k).collect())
 }
 
-/// Write plain index files any AI can read without Sona running:
-///   MAP.md          overview with counts (same as `sona map`)
+/// Write plain index files any AI can read without Sonem running:
+///   MAP.md          overview with counts (same as `sonem map`)
 ///   sounds.tsv      one line per sound, all fields, greppable
 ///   hubs/*.md       one note per category / instrument / key / note / tag,
 ///                   listing its sounds and [[linking]] related hubs
@@ -306,7 +306,7 @@ pub fn export(db: &Db, dir: &std::path::Path, hub_rows: usize) -> Result<usize> 
                 let _ = writeln!(o, "- {facet}: {}", links.join(", "));
             }
         }
-        let _ = writeln!(o, "\n## sounds (first {hub_rows}; full list: grep sounds.tsv or `sona find {q}`)");
+        let _ = writeln!(o, "\n## sounds (first {hub_rows}; full list: grep sounds.tsv or `sonem find {q}`)");
         for s in query::search(db, &f, Sort::Name, hub_rows, 0)? {
             let _ = writeln!(o, "- {}", row(&s));
         }

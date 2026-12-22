@@ -112,6 +112,10 @@ pub fn run(db: &Db, url: &str, model: &str, max: usize, prog: &Progress, log: im
             Ok(v) => v,
             Err(e) => {
                 log(format!("batch failed: {e:#}"));
+                // Ollama itself is gone: leave the rest for a later run.
+                if models(url).is_err() {
+                    anyhow::bail!("Ollama stopped answering; run it again to continue");
+                }
                 // Mark as attempted so a bad batch cannot stall the queue.
                 for it in &items {
                     db.conn.execute("UPDATE sounds SET enriched=2 WHERE id=?1", [it.id])?;
