@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/sonem-core", "crates/sonem-cli", "crates/sonem-app"]
 
 [workspace.package]
-version = "2.3.0"
+version = "2.4.0"
 edition = "2021"
 
 

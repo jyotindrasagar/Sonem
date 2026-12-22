@@ -28,6 +28,10 @@ $toml = Get-Content Cargo.toml -Raw
 $toml = $toml -replace '(?m)^version = "\d+\.\d+\.\d+"', "version = `"$Version`""
 Set-Content Cargo.toml $toml -NoNewline -Encoding utf8
 
+# Keep this PC's folder and user names out of the programs.
+$sep = [string][char]0x1f
+$env:CARGO_ENCODED_RUSTFLAGS = ("--remap-path-prefix=$env:USERPROFILE\.cargo=cargo", "--remap-path-prefix=$env:USERPROFILE\.rustup=rustup", "--remap-path-prefix=$PSScriptRoot=sonem") -join $sep
+
 cargo test --workspace --release
 if ($LASTEXITCODE) { throw 'tests failed' }
 cargo build --release

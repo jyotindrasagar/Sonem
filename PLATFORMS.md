@@ -7,9 +7,9 @@ Each system updates itself from the newest release that has files for it.
 
 | System | Version | Checked |
 |---|---|---|
-| Windows | 2.3.0 | on a real PC |
-| macOS | none yet | being built on GitHub |
-| Linux | none yet | being built on GitHub |
+| Windows | 2.4.0 | on a real PC |
+| macOS | 2.4.0 | starts and works on GitHub's build machine; not tried by a person |
+| Linux | 2.4.0 | starts and works on GitHub's build machine; not tried by a person |
 
 ## Waiting for macOS and Linux
 
