@@ -8,8 +8,8 @@ Each system updates itself from the newest release that has files for it.
 | System | Version | Checked |
 |---|---|---|
 | Windows | 2.3.0 | on a real PC |
-| macOS | 2.3.0 | only on GitHub's build machine |
-| Linux | 2.3.0 | only on GitHub's build machine |
+| macOS | none yet | being built on GitHub |
+| Linux | none yet | being built on GitHub |
 
 ## Waiting for macOS and Linux
 
