@@ -57,7 +57,7 @@ fn chunk(out: &mut Vec<u8>, ty: &[u8], data: &[u8]) {
 }
 
 /// Minimal RGBA PNG with stored (uncompressed) deflate blocks.
-fn png(rgba: &[u8], w: u32, h: u32) -> Vec<u8> {
+pub fn png(rgba: &[u8], w: u32, h: u32) -> Vec<u8> {
     let mut raw = Vec::with_capacity(rgba.len() + h as usize);
     for row in rgba.chunks(w as usize * 4) {
         raw.push(0);

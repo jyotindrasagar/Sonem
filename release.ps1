@@ -41,6 +41,9 @@ git tag "v$Version"
 git push origin HEAD --tags
 if ($LASTEXITCODE) { throw 'git push failed' }
 if (-not $Notes) { $Notes = "Sonem $Version" }
-gh release create "v$Version" (Join-Path $out 'SonemApp.exe') (Join-Path $out 'sonem.exe') (Join-Path $out 'AI_GUIDE.md') (Join-Path $out 'SHA256SUMS.txt') --title "Sonem $Version" --notes $Notes
+# Through a file: Windows PowerShell breaks arguments that contain quotes.
+$notesFile = Join-Path $out 'notes.md'
+[IO.File]::WriteAllText($notesFile, $Notes)
+gh release create "v$Version" (Join-Path $out 'SonemApp.exe') (Join-Path $out 'sonem.exe') (Join-Path $out 'AI_GUIDE.md') (Join-Path $out 'SHA256SUMS.txt') --title "Sonem $Version" --notes-file $notesFile
 if ($LASTEXITCODE) { throw 'gh release failed' }
 Write-Host "Released v$Version. Installed copies update on their next start (or: sonem update)."

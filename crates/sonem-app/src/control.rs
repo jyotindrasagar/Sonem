@@ -21,7 +21,18 @@ pub fn port() -> u16 {
 pub fn spawn(ctx: eframe::egui::Context) -> Receiver<Cmd> {
     let (tx, rx) = channel::<Cmd>();
     std::thread::spawn(move || {
-        let Ok(listener) = TcpListener::bind(("127.0.0.1", port())) else { return };
+        // After an update the closing window may still hold the port for a moment.
+        let mut tries = 0;
+        let listener = loop {
+            match TcpListener::bind(("127.0.0.1", port())) {
+                Ok(l) => break l,
+                Err(_) if tries < 40 => {
+                    tries += 1;
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                Err(_) => return,
+            }
+        };
         for stream in listener.incoming().flatten() {
             let tx = tx.clone();
             let ctx = ctx.clone();
@@ -43,6 +54,10 @@ pub fn spawn(ctx: eframe::egui::Context) -> Receiver<Cmd> {
                 let mut s = stream;
                 let _ = s.write_all(answer.as_bytes());
                 let _ = s.write_all(b"\n");
+                // Child processes started meanwhile (workers, the restarted app)
+                // can hold a copy of this socket; dropping ours would then not
+                // end the connection and the caller would wait forever.
+                let _ = s.shutdown(std::net::Shutdown::Both);
             });
         }
     });
@@ -56,9 +71,13 @@ pub const HELP: &str = "app commands:
   clear                      clear search and all filters
   select <id> | next | prev  select a sound (searches for it if not listed)
   play [id] | stop | pause   audition
+  random                     play a random sound from the results
   loop on|off
   similar [id]               list sounds similar to the selection
   fav [off]                  star the selection
+  copy                       put the selected file on the clipboard
+  settings [page|close]      open the settings window
+  screenshot [file.png]      save a picture of the window
   reveal                     show the selection in Explorer
   index [retry]              scan and analyse libraries now (retry: also unreadable files)
   pause-index                pause; index continues where it stopped

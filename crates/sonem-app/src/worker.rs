@@ -15,6 +15,7 @@ pub enum Req {
     Similar { gen: u64, id: i64 },
     Fav(i64, bool),
     Tags(i64, Vec<String>, Vec<String>),
+    RemoveLibrary(i64),
     ReloadIndex,
 }
 
@@ -122,6 +123,10 @@ fn handle(db: &Db, index: &mut Option<Index>, req: Req, out: &Sender<Resp>) -> a
         }
         Req::Tags(id, add, rm) => {
             db.edit_tags(id, &add, &rm)?;
+        }
+        Req::RemoveLibrary(id) => {
+            db.remove_library(&id.to_string())?;
+            *index = None;
         }
         Req::ReloadIndex => *index = None,
     }

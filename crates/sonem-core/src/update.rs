@@ -168,7 +168,17 @@ pub fn stage(rel: &Release, progress: impl Fn(&str)) -> Result<Vec<String>> {
 
 /// Version waiting to be applied, if any.
 pub fn staged_version() -> Option<String> {
-    std::fs::read_to_string(install_dir().ok()?.join(MARKER)).ok().map(|s| s.trim().to_string())
+    let marker = install_dir().ok()?.join(MARKER);
+    let v = std::fs::read_to_string(&marker).ok()?.trim().to_string();
+    if is_newer(&v, CURRENT) {
+        return Some(v);
+    }
+    // Left over from before a newer install: applying it would downgrade.
+    let _ = std::fs::remove_file(marker);
+    for name in FILES {
+        let _ = std::fs::remove_file(install_dir().ok()?.join(format!("{name}.new")));
+    }
+    None
 }
 
 /// Swap staged files into place. Safe while the programs are running.

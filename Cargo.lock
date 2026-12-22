@@ -3429,21 +3429,24 @@ dependencies = [
 
 [[package]]
 name = "sonem-app"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "anyhow",
+ "clipboard-win",
  "drag",
  "eframe",
  "egui_extras",
  "raw-window-handle",
  "rfd",
  "rodio",
+ "serde",
+ "serde_json",
  "sonem-core",
 ]
 
 [[package]]
 name = "sonem-cli"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "anyhow",
  "serde_json",
@@ -3452,7 +3455,7 @@ dependencies = [
 
 [[package]]
 name = "sonem-core"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "anyhow",
  "crossbeam-channel",

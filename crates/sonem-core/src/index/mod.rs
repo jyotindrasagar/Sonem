@@ -211,8 +211,14 @@ fn pipeline(db_path: &Path, threads: usize, analyze_audio: bool, prog: &Progress
     // One indexer at a time across the app and every terminal. The OS drops
     // the lock if the holder dies.
     let lock = std::fs::File::create(db_path.with_extension("index.lock"))?;
-    if let Err(std::fs::TryLockError::WouldBlock) = lock.try_lock() {
-        bail!("another Sonem window or terminal is already indexing");
+    // A short wait covers a restart, where the old window is just closing.
+    let mut tries = 0;
+    while let Err(std::fs::TryLockError::WouldBlock) = lock.try_lock() {
+        if tries == 12 || prog.stopped() {
+            bail!("another Sonem window or terminal is already indexing");
+        }
+        tries += 1;
+        std::thread::sleep(Duration::from_millis(250));
     }
     let r = scan(&mut db, None, prog)?;
     log(format!("scan: {} new, {} changed, {} removed", r.added, r.changed, r.removed));

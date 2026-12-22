@@ -4,11 +4,14 @@
 
 mod control;
 mod dragimg;
+mod menu;
 mod player;
+mod settings;
 mod worker;
 
 use eframe::egui::{self, Color32, RichText, Sense, Stroke, Vec2};
 use egui_extras::{Column, TableBuilder};
+use menu::Act;
 use player::Player;
 use sonem_core::{
     db::Sound,
@@ -25,6 +28,7 @@ const MINT: Color32 = Color32::from_rgb(110, 231, 200);
 const BG: Color32 = Color32::from_rgb(11, 17, 26);
 const PANEL: Color32 = Color32::from_rgb(15, 23, 34);
 const DIM: Color32 = Color32::from_rgb(130, 146, 166);
+const WARN: Color32 = Color32::from_rgb(240, 170, 110);
 
 fn main() -> eframe::Result<()> {
     if index::pool::worker_main() {
@@ -77,7 +81,14 @@ struct App {
     sel: Option<usize>,
     scroll_to: Option<usize>,
     player: Player,
-    autoplay: bool,
+    /// Preferences, and what is on disk.
+    set: settings::Settings,
+    saved: settings::Settings,
+    settings_page: Option<settings::Page>,
+    /// Library whose removal waits for a confirmation.
+    remove_ask: Option<i64>,
+    unreadable: settings::Unreadable,
+    shot: Option<PathBuf>,
     wave: Option<Wave>,
     wave_rx: mpsc::Receiver<Wave>,
     wave_tx: mpsc::Sender<(i64, PathBuf)>,
@@ -85,9 +96,7 @@ struct App {
     db: Option<sonem_core::Db>,
     prog: Arc<index::Progress>,
     log: Arc<std::sync::Mutex<Vec<String>>>,
-    ai_model: String,
     ai_models: Arc<std::sync::Mutex<Vec<String>>>,
-    use_ai: bool,
     last_refresh: Instant,
     pending_drag: Option<PathBuf>,
     tag_edit: String,
@@ -96,6 +105,10 @@ struct App {
     waiting: Vec<(u64, mpsc::Sender<String>)>,
     pending_select: Option<(i64, bool)>,
     upd: Arc<std::sync::Mutex<Upd>>,
+    /// When GitHub was last asked; a window left open for days still updates.
+    upd_checked: Instant,
+    /// Restart into the update at this time, once the command was answered.
+    restart_at: Option<Instant>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -160,13 +173,10 @@ impl App {
         let log: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
         let (tx, rx) = worker::spawn(cc.egui_ctx.clone(), log.clone());
         let (wave_tx, wave_rx) = wave_thread(cc.egui_ctx.clone());
-        // Asking Ollama can take seconds when it is not running: never on the UI thread.
-        let ai_models: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
-        let m = ai_models.clone();
-        std::thread::spawn(move || {
-            let found = enrich::models(enrich::DEFAULT_URL).unwrap_or_default();
-            *m.lock().unwrap() = found;
-        });
+        let set = settings::Settings::load();
+        let mut player = Player::new();
+        player.set_volume(set.volume);
+        player.looping = set.looping;
         let mut app = Self {
             tx,
             rx,
@@ -178,17 +188,20 @@ impl App {
             data: Resp { gen: 0, rows: vec![], total: 0, facets: vec![], libs: vec![], title: None, tree: vec![] },
             sel: None,
             scroll_to: None,
-            player: Player::new(),
-            autoplay: true,
+            player,
+            saved: set.clone(),
+            set,
+            settings_page: None,
+            remove_ask: None,
+            unreadable: Default::default(),
+            shot: None,
             wave: None,
             wave_rx,
             wave_tx,
             db: sonem_core::Db::open_default().ok(),
             prog: Arc::new(index::Progress::default()),
             log,
-            ai_model: String::new(),
-            use_ai: false,
-            ai_models,
+            ai_models: Default::default(),
             last_refresh: Instant::now(),
             pending_drag: None,
             tag_edit: String::new(),
@@ -197,8 +210,12 @@ impl App {
             waiting: vec![],
             pending_select: None,
             upd: Arc::new(std::sync::Mutex::new(Upd::Idle)),
+            upd_checked: Instant::now(),
+            restart_at: None,
         };
-        if std::env::var("SONEM_NO_UPDATE").is_err() {
+        app.find_models(&cc.egui_ctx);
+        app.apply_on_top(&cc.egui_ctx);
+        if app.updates_on() {
             app.check_update(&cc.egui_ctx);
         }
         // Closed, crashed or lost power while indexing: carry on by itself.
@@ -206,6 +223,98 @@ impl App {
             app.start_index(&cc.egui_ctx);
         }
         app
+    }
+
+    fn updates_on(&self) -> bool {
+        self.set.auto_update && std::env::var("SONEM_NO_UPDATE").is_err()
+    }
+
+    /// Asking Ollama can take seconds when it is not running: never on the UI thread.
+    fn find_models(&self, ctx: &egui::Context) {
+        let (m, ctx) = (self.ai_models.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let found = enrich::models(enrich::DEFAULT_URL).unwrap_or_default();
+            *m.lock().unwrap() = found;
+            ctx.request_repaint();
+        });
+    }
+
+    fn apply_on_top(&self, ctx: &egui::Context) {
+        let level = if self.set.on_top { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal };
+        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(level));
+    }
+
+    fn pick_folders(&mut self, ctx: &egui::Context) {
+        if let Some(f) = rfd::FileDialog::new().set_title("Add sound library folders").pick_folders() {
+            self.add_folders(f, ctx);
+        }
+    }
+
+    fn retry_unreadable(&mut self, ctx: &egui::Context) {
+        if let Some(Err(e)) = self.db.as_ref().map(index::retry_failed) {
+            self.log.lock().unwrap().push(format!("{e:#}"));
+        }
+        self.start_index(ctx);
+    }
+
+    fn play_pause(&mut self) {
+        if self.player.playing() || self.player.position().is_some() {
+            self.player.toggle();
+            return;
+        }
+        if self.sel.is_none() {
+            self.select(0, false);
+        }
+        if let Some(s) = self.selected().cloned() {
+            self.player.play(std::path::Path::new(&s.path), 0.0, s.duration.unwrap_or(0.0));
+        }
+    }
+
+    fn random(&mut self) {
+        let n = self.data.rows.len();
+        if n > 0 {
+            let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64 / 100);
+            self.select((t.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 20) as usize % n, true);
+        }
+    }
+
+    fn set_loop(&mut self, on: bool) {
+        self.set.looping = on;
+        self.player.looping = on;
+        // Looping is decided when a sound starts, so restart at the same place.
+        if let (true, Some(p), Some(s)) = (self.player.playing(), self.player.position(), self.selected().cloned()) {
+            self.player.play(std::path::Path::new(&s.path), p, s.duration.unwrap_or(0.0));
+        }
+    }
+
+    fn similar(&mut self, id: i64) {
+        self.gen += 1;
+        let _ = self.tx.send(Req::Similar { gen: self.gen, id });
+        // Keep the similar list until the search or filters change.
+        self.sent = Some((self.text.clone(), self.facets.clone(), sort_key(self.sort)));
+    }
+
+    fn star(&mut self, on: bool) {
+        if let Some(s) = self.sel.and_then(|i| self.data.rows.get_mut(i)) {
+            s.favorite = on;
+            let _ = self.tx.send(Req::Fav(s.id, on));
+        }
+    }
+
+    fn reveal(&self) {
+        if let Some(s) = self.selected() {
+            let _ = std::process::Command::new("explorer").arg(format!("/select,{}", s.path)).spawn();
+        }
+    }
+
+    /// Put the selected file itself on the clipboard, as Explorer does.
+    fn copy_file(&self) -> anyhow::Result<String> {
+        let s = self.selected().ok_or_else(|| anyhow::anyhow!("select a sound first"))?;
+        anyhow::ensure!(std::path::Path::new(&s.path).is_file(), "the file is not there: {}", s.path);
+        let _open = clipboard_win::Clipboard::new_attempts(10).map_err(|e| anyhow::anyhow!("clipboard is busy: {e}"))?;
+        clipboard_win::raw::empty().and_then(|_| clipboard_win::raw::set_file_list(&[s.path.as_str()])).map_err(|e| anyhow::anyhow!("{e}"))?;
+        self.log.lock().unwrap().push(format!("copied {}", s.name));
+        Ok(format!("copied file: {}", s.path))
     }
 
     fn filter(&self) -> Filter {
@@ -274,7 +383,7 @@ impl App {
         self.prog.stop.store(false, Relaxed);
         let prog = self.prog.clone();
         let log = self.log.clone();
-        let (use_ai, model) = (self.use_ai, self.ai_model.clone());
+        let (use_ai, model) = (self.set.use_ai, self.set.ai_model.clone());
         let ctx = ctx.clone();
         let tx = self.tx.clone();
         std::thread::spawn(move || {
@@ -352,7 +461,7 @@ impl App {
             "clear" => { self.text.clear(); self.facets = Facets::default(); self.request(true); wait = true; }
             "select" | "play" if id_arg.is_some() => {
                 let id = id_arg.unwrap();
-                let play = verb == "play" || self.autoplay;
+                let play = verb == "play" || self.set.autoplay;
                 match self.data.rows.iter().position(|s| s.id == id) {
                     Some(i) => self.select(i, play),
                     None => {
@@ -364,49 +473,39 @@ impl App {
                     }
                 }
             }
-            "play" => {
-                if !self.player.toggle() && !self.player.playing() {
-                    if self.sel.is_none() { self.select(0, false); }
-                    if let Some(s) = self.selected().cloned() {
-                        self.player.play(std::path::Path::new(&s.path), 0.0, s.duration.unwrap_or(0.0));
-                    }
-                }
+            "play" => { if !self.player.playing() { self.play_pause(); } }
+            "random" => self.random(),
+            "copy" => reply = Some(self.copy_file().unwrap_or_else(|e| format!("error: {e:#}"))),
+            "settings" => {
+                let a = arg.to_lowercase();
+                self.settings_page = if a == "close" { None } else {
+                    Some(settings::PAGES.iter().find(|(_, n)| !a.is_empty() && n.to_lowercase().contains(&a)).map_or(settings::Page::Libraries, |p| p.0))
+                };
             }
-            "next" => { let n = self.sel.map_or(0, |s| s + 1); self.select(n, self.autoplay); }
-            "prev" => { let n = self.sel.map_or(0, |s| s.saturating_sub(1)); self.select(n, self.autoplay); }
+            "screenshot" => {
+                self.shot = Some(if arg.is_empty() { sonem_core::data_dir().join("screenshot.png") } else { PathBuf::from(&arg) });
+                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot);
+                reply = Some(format!("saving {}", self.shot.as_ref().unwrap().display()));
+            }
+            "next" => { let n = self.sel.map_or(0, |s| s + 1); self.select(n, self.set.autoplay); }
+            "prev" => { let n = self.sel.map_or(0, |s| s.saturating_sub(1)); self.select(n, self.set.autoplay); }
             "stop" => self.player.stop(),
             "pause" => { if self.player.playing() { self.player.toggle(); } }
-            "loop" => self.player.looping = arg != "off",
+            "loop" => self.set_loop(arg != "off"),
             "similar" => {
                 let id = id_arg.or(self.selected().map(|s| s.id));
                 match id {
                     Some(id) => {
-                        self.gen += 1;
-                        let _ = self.tx.send(Req::Similar { gen: self.gen, id });
-                        self.sent = Some((self.text.clone(), self.facets.clone(), sort_key(self.sort)));
+                        self.similar(id);
                         wait = true;
                     }
                     None => reply = Some("error: select a sound or give an id".into()),
                 }
             }
-            "fav" => {
-                if let Some(i) = self.sel {
-                    let on = arg != "off";
-                    let id = self.data.rows[i].id;
-                    self.data.rows[i].favorite = on;
-                    let _ = self.tx.send(Req::Fav(id, on));
-                }
-            }
-            "reveal" => {
-                if let Some(s) = self.selected() {
-                    let _ = std::process::Command::new("explorer").arg(format!("/select,{}", s.path)).spawn();
-                }
-            }
+            "fav" => self.star(arg != "off"),
+            "reveal" => self.reveal(),
             "index" => {
-                if arg == "retry" {
-                    if let Some(Err(e)) = self.db.as_ref().map(index::retry_failed) { self.log.lock().unwrap().push(format!("{e:#}")); }
-                }
-                self.start_index(ctx);
+                if arg == "retry" { self.retry_unreadable(ctx); } else { self.start_index(ctx); }
                 reply = Some("indexing started".into());
             }
             "pause-index" => { self.prog.stop.store(true, Relaxed); reply = Some("indexing paused; `index` continues".into()); }
@@ -414,7 +513,7 @@ impl App {
             "update" => {
                 let st = self.upd.lock().unwrap().clone();
                 match st {
-                    Upd::Ready(v) if arg == "now" => { reply = Some(format!("installing {v} and restarting")); self.restart_into_update(ctx); }
+                    Upd::Ready(v) if arg == "now" => { reply = Some(format!("installing {v} and restarting")); self.restart_at = Some(Instant::now() + Duration::from_millis(500)); }
                     Upd::Ready(v) => reply = Some(format!("update {v} downloaded; `sonem app update now` installs and restarts")),
                     _ => { self.check_update(ctx); reply = Some("checking GitHub for updates".into()); }
                 }
@@ -430,6 +529,34 @@ impl App {
             let _ = cmd.reply.send(self.state_text());
         }
         ctx.request_repaint();
+    }
+
+    /// Apply and store changed preferences; finish a requested screenshot.
+    fn after_frame(&mut self, ctx: &egui::Context) {
+        if self.player.volume != self.set.volume {
+            self.player.set_volume(self.set.volume);
+        }
+        if self.set.pause_in_background && self.player.playing() && ctx.input(|i| i.viewport().focused == Some(false)) {
+            self.player.toggle();
+        }
+        // Not on every step of a slider drag.
+        if self.set != self.saved && !ctx.input(|i| i.pointer.any_down()) {
+            self.set.save();
+            self.saved = self.set.clone();
+        }
+        if self.shot.is_some() {
+            let img = ctx.input(|i| i.events.iter().find_map(|e| match e {
+                egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                _ => None,
+            }));
+            if let Some((img, path)) = img.and_then(|i| Some((i, self.shot.take()?))) {
+                let rgba: Vec<u8> = img.pixels.iter().flat_map(|p| p.to_array()).collect();
+                let png = dragimg::png(&rgba, img.size[0] as u32, img.size[1] as u32);
+                if let Err(e) = std::fs::write(&path, png) {
+                    self.log.lock().unwrap().push(format!("screenshot: {e}"));
+                }
+            }
+        }
     }
 
     fn add_folders(&mut self, folders: Vec<PathBuf>, ctx: &egui::Context) {
@@ -497,6 +624,8 @@ fn style(ctx: &egui::Context) {
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(30, 42, 56));
     ctx.set_visuals(v);
     let mut s = (*ctx.style()).clone();
+    // Names are for looking at, not for copying: no text cursor over them.
+    s.interaction.selectable_labels = false;
     s.spacing.item_spacing = Vec2::new(6.0, 3.0);
     s.spacing.button_padding = Vec2::new(6.0, 2.0);
     s.spacing.interact_size.y = 20.0;
@@ -617,6 +746,19 @@ impl eframe::App for App {
                 self.sel = keep.and_then(|id| self.data.rows.iter().position(|s| s.id == id));
             }
         }
+        if self.restart_at.is_some_and(|t| t <= Instant::now()) {
+            self.restart_at = None;
+            self.restart_into_update(ctx);
+        } else if self.restart_at.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        if self.upd_checked.elapsed() > Duration::from_secs(4 * 3600) {
+            self.upd_checked = Instant::now();
+            if self.updates_on() {
+                self.check_update(ctx);
+            }
+        }
+        ctx.request_repaint_after(Duration::from_secs(600)); // an idle window still gets here
         // Commands from the local control channel (AI agents, scripts).
         while let Ok(cmd) = self.ctl.try_recv() {
             self.handle_cmd(ctx, cmd);
@@ -659,41 +801,27 @@ impl eframe::App for App {
 
         // ---- keyboard ------------------------------------------------------------
         let typing = ctx.memory(|m| m.focused().is_some()) && ctx.wants_keyboard_input();
-        ctx.input(|i| {
-            if i.modifiers.command && i.key_pressed(egui::Key::K) {
-                self.focus_search = true;
-            }
-        });
+        self.shortcuts(ctx);
         if !typing {
-            let (down, up, space, esc) = ctx.input(|i| {
-                (i.key_pressed(egui::Key::ArrowDown), i.key_pressed(egui::Key::ArrowUp), i.key_pressed(egui::Key::Space), i.key_pressed(egui::Key::Escape))
-            });
+            let (down, up) = ctx.input(|i| (i.key_pressed(egui::Key::ArrowDown), i.key_pressed(egui::Key::ArrowUp)));
             if down {
                 let n = self.sel.map_or(0, |s| s + 1);
-                self.select(n, self.autoplay);
+                self.select(n, self.set.autoplay);
             }
             if up {
                 let n = self.sel.map_or(0, |s| s.saturating_sub(1));
-                self.select(n, self.autoplay);
-            }
-            if space {
-                if !self.player.toggle() && !self.player.playing() {
-                    if let Some(s) = self.selected().cloned() {
-                        self.player.play(std::path::Path::new(&s.path), 0.0, s.duration.unwrap_or(0.0));
-                    }
-                }
-            }
-            if esc {
-                self.player.stop();
+                self.select(n, self.set.autoplay);
             }
         } else if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
             // Leave the search box with Down and start browsing.
             ctx.memory_mut(|m| m.surrender_focus(egui::Id::new("search")));
-            self.select(self.sel.map_or(0, |s| s), self.autoplay);
+            self.select(self.sel.map_or(0, |s| s), self.set.autoplay);
         }
 
         // ---- top bar ---------------------------------------------------------------
         egui::TopBottomPanel::top("top").frame(egui::Frame::none().fill(BG).inner_margin(egui::Margin::symmetric(10.0, 7.0))).show(ctx, |ui| {
+            self.menu_bar(ui, ctx);
+            ui.add_space(2.0);
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Sonem").color(MINT).strong().size(16.0))
                     .on_hover_text(format!("Sonem {}", sonem_core::update::CURRENT));
@@ -715,7 +843,7 @@ impl eframe::App for App {
                     }
                     _ => {}
                 }
-                let w = (ui.available_width() - 470.0).max(200.0);
+                let w = (ui.available_width() - 225.0).max(200.0);
                 let r = ui.add(
                     egui::TextEdit::singleline(&mut self.text)
                         .id(egui::Id::new("search"))
@@ -742,38 +870,18 @@ impl eframe::App for App {
                             ui.selectable_value(&mut self.sort, s, l);
                         }
                     });
-                if ui.button("+ Add folders").on_hover_text("Add any number of library folders. You can also drop folders on the window.").clicked() {
-                    if let Some(f) = rfd::FileDialog::new().set_title("Add sound library folders").pick_folders() {
-                        self.add_folders(f, ctx);
-                    }
+                if ui.button(RichText::new("⚙").size(16.0)).on_hover_text("Settings: libraries, indexing, local AI, playback, updates").clicked() {
+                    self.settings_page = if self.settings_page.is_some() { None } else { Some(settings::Page::Libraries) };
                 }
-                if indexing {
-                    if ui.button("Pause").clicked() {
-                        self.prog.stop.store(true, Relaxed);
-                    }
-                } else if ui.button("Index").on_hover_text("Scan for new/changed files and analyse audio. Resumes where it stopped.").clicked() {
-                    self.start_index(ctx);
-                }
-                ui.menu_button("AI", |ui| {
-                    ui.label("One-time descriptions and tags from a local model (Ollama). Runs only while indexing.");
-                    ui.checkbox(&mut self.use_ai, "Describe sounds with local AI after analysis");
-                    let models = self.ai_models.lock().unwrap().clone();
-                    if self.ai_model.is_empty() {
-                        self.ai_model = models.first().cloned().unwrap_or_default();
-                    }
-                    if models.is_empty() {
-                        ui.colored_label(DIM, "Ollama not reachable or no models installed.");
-                    }
-                    for m in models {
-                        ui.radio_value(&mut self.ai_model, m.clone(), m);
-                    }
-                });
             });
             if indexing || !self.log.lock().unwrap().is_empty() {
                 ui.horizontal(|ui| {
                     let stage = self.prog.stage();
                     let (d, t) = (self.prog.done.load(Relaxed), self.prog.total.load(Relaxed));
                     if indexing {
+                        if ui.small_button("Pause").clicked() {
+                            self.prog.stop.store(true, Relaxed);
+                        }
                         let frac = if t > 0 { d as f32 / t as f32 } else { 0.0 };
                         let bad = self.prog.failed.load(Relaxed);
                         let bad = if bad > 0 { format!("  ({bad} unreadable)") } else { String::new() };
@@ -855,7 +963,8 @@ impl eframe::App for App {
         });
 
         // ---- facet sidebar -------------------------------------------------------------
-        egui::SidePanel::left("facets").resizable(true).default_width(235.0).min_width(170.0).show(ctx, |ui| {
+        let mut add = false;
+        egui::SidePanel::left("facets").resizable(true).default_width(235.0).min_width(170.0).show_animated(ctx, self.set.sidebar, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 let get = |name: &str| self.data.facets.iter().find(|(n, _)| *n == name).map(|(_, v)| v.clone()).unwrap_or_default();
                 let mut fc = self.facets.clone();
@@ -869,7 +978,10 @@ impl eframe::App for App {
                     .collect();
                 if libs.is_empty() {
                     ui.add_space(8.0);
-                    ui.label(RichText::new("No libraries yet.\nClick “Add folders” or drop folders here.\nAdd all your libraries at once; Sonem searches across every one.").color(DIM));
+                    ui.label(RichText::new("No libraries yet.\nDrop folders here or add them below.\nSonem searches across all of them.").color(DIM));
+                    if ui.button("+ Add folders").clicked() {
+                        add = true;
+                    }
                 }
                 facet_list(ui, "LIBRARIES", &libs, &mut fc.lib, |s| s.to_string(), 100);
                 facet_list(ui, "TYPE", &get("domain"), &mut fc.domain, |s| domain_label(s).to_string(), 10);
@@ -910,6 +1022,10 @@ impl eframe::App for App {
             });
         });
 
+        if add {
+            self.act(ctx, Act::AddFolders);
+        }
+
         // ---- preview / waveform ------------------------------------------------------------
         egui::TopBottomPanel::bottom("preview").resizable(false).exact_height(132.0).frame(egui::Frame::none().fill(BG).inner_margin(egui::Margin::symmetric(10.0, 6.0))).show(ctx, |ui| {
             let Some(s) = self.selected().cloned() else {
@@ -919,33 +1035,25 @@ impl eframe::App for App {
             ui.horizontal(|ui| {
                 let playing = self.player.playing();
                 if ui.button(if playing { "⏸" } else { "▶" }).clicked() {
-                    if !self.player.toggle() && !playing {
-                        self.player.play(std::path::Path::new(&s.path), 0.0, s.duration.unwrap_or(0.0));
-                    }
+                    self.play_pause();
                 }
-                if ui.toggle_value(&mut self.player.looping, "⟲").on_hover_text("Loop").changed() {
-                    self.player.play(std::path::Path::new(&s.path), self.player.position().unwrap_or(0.0), s.duration.unwrap_or(0.0));
+                if ui.selectable_label(self.set.looping, "⟲").on_hover_text("Loop").clicked() {
+                    self.set_loop(!self.set.looping);
                 }
-                ui.checkbox(&mut self.autoplay, RichText::new("Auto-play").small());
-                let mut v = self.player.volume;
-                if ui.add(egui::Slider::new(&mut v, 0.0..=1.0).show_value(false)).changed() {
-                    self.player.set_volume(v);
-                }
+                ui.checkbox(&mut self.set.autoplay, RichText::new("Auto-play").small());
+                ui.add(egui::Slider::new(&mut self.set.volume, 0.0..=1.0).show_value(false));
                 let star = if s.favorite { "★" } else { "☆" };
                 if ui.button(star).clicked() {
-                    let _ = self.tx.send(Req::Fav(s.id, !s.favorite));
-                    if let Some(i) = self.sel {
-                        self.data.rows[i].favorite = !s.favorite;
-                    }
+                    self.star(!s.favorite);
                 }
                 if ui.button("≈ Similar").on_hover_text("Sounds that sound like this one (spectrum, timbre, pitch, envelope)").clicked() {
-                    self.gen += 1;
-                    let _ = self.tx.send(Req::Similar { gen: self.gen, id: s.id });
-                    // Keep the similar list until the search or filters change.
-                    self.sent = Some((self.text.clone(), self.facets.clone(), sort_key(self.sort)));
+                    self.similar(s.id);
+                }
+                if ui.button("Copy file").on_hover_text("Ctrl+C").clicked() {
+                    self.act(ctx, Act::Copy);
                 }
                 if ui.button("Show in Explorer").clicked() {
-                    let _ = std::process::Command::new("explorer").arg(format!("/select,{}", s.path)).spawn();
+                    self.reveal();
                 }
                 ui.label(RichText::new(&s.name).strong());
                 let mut info = vec![domain_label(&s.domain).to_string()];
@@ -1041,6 +1149,7 @@ impl eframe::App for App {
             let rows = self.data.rows.len();
             let mut clicked: Option<usize> = None;
             let mut drag_from: Option<usize> = None;
+            let mut menu: Option<(usize, Act)> = None;
             let mut table = TableBuilder::new(ui)
                 .striped(true)
                 .sense(Sense::click_and_drag())
@@ -1111,13 +1220,27 @@ impl eframe::App for App {
                         if r.clicked() {
                             clicked = Some(i);
                         }
-                        if r.drag_started() {
+                        r.context_menu(|ui| {
+                            for (t, a) in [("Copy file", Act::Copy), ("Find similar sounds", Act::Similar), ("Star / unstar", Act::Star), ("Show in Explorer", Act::Reveal)] {
+                                if ui.button(t).clicked() {
+                                    menu = Some((i, a));
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+                        if r.drag_started_by(egui::PointerButton::Primary) {
                             drag_from = Some(i);
                         }
                     });
                 });
             if let Some(i) = clicked {
-                self.select(i, self.autoplay);
+                self.select(i, self.set.autoplay);
+            }
+            if let Some((i, a)) = menu {
+                if self.sel != Some(i) {
+                    self.select(i, false);
+                }
+                self.act(ctx, a);
             }
             if let Some(i) = drag_from {
                 if self.sel != Some(i) {
@@ -1128,7 +1251,12 @@ impl eframe::App for App {
         });
 
         // ---- native drag-out (after layout; blocks until drop) ----------------------------------
+        self.settings_window(ctx);
+        self.after_frame(ctx);
         if let Some(path) = self.pending_drag.take() {
+            if self.set.stop_on_drag {
+                self.player.stop();
+            }
             let peaks = self.wave.as_ref().map(|w| w.peaks.clone()).unwrap_or_default();
             let img = drag::Image::Raw(dragimg::chip(&peaks));
             let _ = drag::start_drag(frame, drag::DragItem::Files(vec![path]), img, |_r, _p| {}, drag::Options { skip_animatation_on_cancel_or_failure: true, ..Default::default() });

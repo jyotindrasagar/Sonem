@@ -1,4 +1,4 @@
-﻿[package]
+[package]
 name = "sonem-app"
 version.workspace = true
 edition.workspace = true
@@ -16,3 +16,6 @@ rodio = { version = "0.19", default-features = false, features = [] }
 rfd = "0.15"
 drag = "2"
 raw-window-handle = "0.6"
+serde.workspace = true
+serde_json.workspace = true
+clipboard-win = { version = "5.5", features = ["std"] }
