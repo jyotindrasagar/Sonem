@@ -65,6 +65,12 @@ fn area<R>(ui: &mut egui::Ui, id: &str, r: Rect, f: impl FnOnce(&mut egui::Ui) -
 }
 
 impl App {
+    /// An explanation with the action's current shortcut behind it.
+    fn tip(&self, what: &str, act: Act) -> String {
+        let k = keys::text(&self.set.keys, act);
+        if k.is_empty() { what.into() } else { format!("{what} ({k})") }
+    }
+
     pub fn draw(&mut self, ctx: &egui::Context) {
         let p = pal(ctx);
         egui::CentralPanel::default().frame(egui::Frame::none().fill(p.bg)).show(ctx, |ui| {
@@ -166,7 +172,7 @@ impl App {
             }
         }
         let fav = self.facets.fav;
-        if tile(ui, r.bottom() - 2.0 * step + 12.0, h, if fav { "starred" } else { "star" }, "Starred", fav).on_hover_text("Only the sounds you starred (Ctrl+D stars one)").clicked() {
+        if tile(ui, r.bottom() - 2.0 * step + 12.0, h, if fav { "starred" } else { "star" }, "Starred", fav).on_hover_text(self.tip("Only the sounds you starred", Act::Favorites)).clicked() {
             self.facets.fav = !fav;
         }
         let resp = tile(ui, r.bottom() - step + 12.0, h, "tape", "Browse", browse);
@@ -376,7 +382,7 @@ impl App {
         surface(ui.painter(), r, 22.0, Kind::Raised, p.bg);
         let (on, values, sound) = { let s = self.sims.last().unwrap(); (s.on, s.values(), s.sound.clone()) };
         let c = pos2(r.left() + 48.0, r.center().y - 9.0);
-        let back = icon_button(ui, "back", c, 52.0, false, "Back to where you were (Alt+Left)").clicked();
+        let back = icon_button(ui, "back", c, 52.0, false, &self.tip("Back to where you were", Act::Back)).clicked();
         text(ui.painter(), c + vec2(0.0, 42.0), Align2::CENTER_CENTER, "Back", bold(13.0), p.text);
 
         // Six tiles on the right, the sound in the room that is left.
@@ -469,7 +475,7 @@ impl App {
                         set.remove(&v);
                     }
                 }
-                if (self.facets != Facets::default() || !self.text.is_empty()) && ui.button("Clear all").on_hover_text("Alt+Backspace").clicked() {
+                if (self.facets != Facets::default() || !self.text.is_empty()) && ui.button("Clear all").on_hover_text(keys::text(&self.set.keys, Act::ClearAll)).clicked() {
                     self.act(ctx, Act::ClearAll);
                 }
             });
@@ -636,16 +642,16 @@ impl App {
         surface(ui.painter(), r, 26.0, Kind::Raised, p.bg);
         let y = r.center().y;
         let x = r.left();
-        if icon_button(ui, "prev", pos2(x + 40.0, y), 40.0, false, "Previous (Up)").clicked() {
+        if icon_button(ui, "prev", pos2(x + 40.0, y), 40.0, false, &self.tip("Previous", Act::Prev)).clicked() {
             self.step(-1);
         }
         let play = Rect::from_center_size(pos2(x + 108.0, y), vec2(66.0, 66.0));
         let resp = button(ui, "play", play, 33.0, false);
         icon(ui, play.center(), 28.0, if self.player.playing() { "pause" } else { "play" }, p.blue);
-        if resp.on_hover_text("Play / pause (Space)").clicked() {
+        if resp.on_hover_text(self.tip("Play / pause", Act::PlayPause)).clicked() {
             self.play_pause();
         }
-        if icon_button(ui, "next", pos2(x + 176.0, y), 40.0, false, "Next (Down)").clicked() {
+        if icon_button(ui, "next", pos2(x + 176.0, y), 40.0, false, &self.tip("Next", Act::Next)).clicked() {
             self.step(1);
         }
         // Right side, from the edge inwards.
@@ -660,9 +666,9 @@ impl App {
         });
         let s = self.selected().cloned();
         let fav = s.as_ref().is_some_and(|s| s.favorite);
-        for (name, on, tip, act) in [("copy", false, if self.part().is_some() { "Copy the selected part as a file (Ctrl+C)" } else { "Copy the file (Ctrl+C)" }, Act::Copy), ("loop", self.set.looping, "Loop (Ctrl+L)", Act::Loop), (if fav { "starred" } else { "star" }, fav, "Star (Ctrl+D)", Act::Star)] {
+        for (name, on, tip, act) in [("copy", false, self.tip(if self.part().is_some() { "Copy the selected part as a file" } else { "Copy the file" }, Act::Copy), Act::Copy), ("loop", self.set.looping, self.tip("Loop", Act::Loop), Act::Loop), (if fav { "starred" } else { "star" }, fav, self.tip("Star", Act::Star), Act::Star)] {
             bx -= 55.0;
-            if icon_button(ui, name, pos2(bx, y), 40.0, on, tip).clicked() {
+            if icon_button(ui, name, pos2(bx, y), 40.0, on, &tip).clicked() {
                 self.act(ctx, act);
             }
         }

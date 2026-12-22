@@ -44,6 +44,8 @@ Sonem updates itself on all three. The newest release may be for Windows only;
   then drag the selection into your editor. WAV parts are exact copies of the
   samples; other formats are decoded once and never compressed again. Used
   parts are kept in `Music/Sonem Clips` (Settings, Playback).
+- **Your own shortcuts**: change any of them in Settings, Shortcuts, and export
+  or import them as a JSON file.
 - **Drag out** any row into Premiere, a DAW or Explorer with a small native
   drag image (shell-composited: no lag or wobble).
 

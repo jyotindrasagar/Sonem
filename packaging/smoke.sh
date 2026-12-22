@@ -14,9 +14,10 @@ P
 "$bin/SonemApp" >"$out/app.log" 2>&1 & pid=$!
 trap 'kill $pid 2>/dev/null || true; cat "$tmp/data/crash.log" >>"$out/app.log" 2>/dev/null || true' EXIT
 for _ in $(seq 30); do "$bin/sonem" app state >/dev/null 2>&1 && break; sleep 1; done
-"$bin/sonem" app search whoosh | grep "results: 2"
+"$bin/sonem" app search whoosh | grep "results: 3"
 "$bin/sonem" app next >/dev/null; "$bin/sonem" app similar tone >/dev/null; "$bin/sonem" app copy || true
 sleep 2; "$bin/sonem" app screenshot "$out/screen.png"; sleep 2
 "$bin/sonem" app settings ai >/dev/null; sleep 1; "$bin/sonem" app screenshot "$out/screen-ai.png"; sleep 2
+for k in Down Ctrl+S Alt+Left; do "$bin/sonem" app press $k >/dev/null; done; sleep 1; "$bin/sonem" app clip 0.1 0.4
 kill -0 $pid; test -s "$out/screen.png"
 echo "The app runs."

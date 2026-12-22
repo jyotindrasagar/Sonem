@@ -8,6 +8,7 @@ mod similar;
 mod control;
 mod dragimg;
 mod icons;
+mod keys;
 mod menu;
 mod os;
 mod player;
@@ -170,6 +171,9 @@ struct App {
     clip_grip: Option<clip::Grip>,
     /// The selection is being dragged out of the window.
     clip_out: bool,
+    /// The shortcut the settings page is listening for, and its last message.
+    key_wait: Option<keys::Waiting>,
+    key_note: String,
     /// Mouse events from the control channel, one per frame.
     mouse: std::collections::VecDeque<egui::Event>,
     last_refresh: Instant,
@@ -291,6 +295,8 @@ impl App {
             clip: None,
             clip_grip: None,
             clip_out: false,
+            key_wait: None,
+            key_note: String::new(),
             mouse: Default::default(),
             last_refresh: Instant::now(),
             pending_drag: None,
@@ -691,6 +697,18 @@ impl App {
                 }
             }
             "back" => { if self.sims.is_empty() { reply = Some("error: nothing to go back to".into()); } else { self.back(); wait = true; } }
+            "keys" => reply = Some(self.keys_cmd(&arg)),
+            // Like `mouse`: a key press inside the window only.
+            "press" => match keys::Combo::parse(&arg) {
+                Some(c) => {
+                    let modifiers = egui::Modifiers { alt: c.alt, ctrl: c.command, shift: c.shift, mac_cmd: false, command: c.command };
+                    for pressed in [true, false] {
+                        self.mouse.push_back(egui::Event::Key { key: c.key, physical_key: None, pressed, repeat: false, modifiers });
+                    }
+                    reply = Some("ok".into());
+                }
+                None => reply = Some("error: press Ctrl+Shift+F".into()),
+            },
             "ai" => reply = Some(self.ai_cmd(ctx, &arg)),
             "fav" => self.star(arg != "off"),
             "reveal" => self.reveal(),
@@ -903,17 +921,8 @@ impl eframe::App for App {
         }
 
         // ---- keyboard ------------------------------------------------------------
-        let typing = ctx.memory(|m| m.focused().is_some()) && ctx.wants_keyboard_input();
         self.shortcuts(ctx);
-        if !typing {
-            let (down, up) = ctx.input(|i| (i.key_pressed(egui::Key::ArrowDown), i.key_pressed(egui::Key::ArrowUp)));
-            if down {
-                self.step(1);
-            }
-            if up {
-                self.step(-1);
-            }
-        } else if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
+        if ctx.memory(|m| m.has_focus(egui::Id::new("search"))) && ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
             // Leave the search box with Down and start browsing.
             ctx.memory_mut(|m| m.surrender_focus(egui::Id::new("search")));
             self.select(self.sel.map_or(0, |s| s), self.set.autoplay);

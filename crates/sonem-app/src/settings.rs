@@ -52,6 +52,8 @@ pub struct Settings {
     /// Show more, smaller rows.
     pub compact: bool,
     pub browse_categories: bool,
+    /// Shortcuts the user changed.
+    pub keys: keys::Keys,
 }
 
 impl Default for Settings {
@@ -75,6 +77,7 @@ impl Default for Settings {
             look: Look::Light,
             compact: false,
             browse_categories: false,
+            keys: Default::default(),
         }
     }
 }
@@ -131,25 +134,6 @@ pub const PAGES: [(Page, &str); 7] = [
     (Page::Shortcuts, "Shortcuts"),
 ];
 
-const KEYS: &[(&str, &str)] = &[
-    ("Up / Down", "Previous / next sound"),
-    ("Space", "Play / pause"),
-    ("Ctrl+Shift+Space", "Play a random sound from the results"),
-    ("Escape", "Let go of the selected part, else stop"),
-    ("Ctrl+L", "Loop on / off"),
-    ("Ctrl+C", "Copy the sound file (paste it in a folder, Premiere…)"),
-    ("Ctrl+F or Ctrl+K", "Search"),
-    ("Alt+Backspace", "Clear search and filters"),
-    ("Alt+Left", "Back from similar sounds"),
-    ("Ctrl+D", "Star / unstar"),
-    ("Ctrl+Shift+F", "Show favorites only"),
-    ("Ctrl+B", "Show / hide the sidebar"),
-    ("Ctrl+O", "Add library folders"),
-    ("Ctrl+,", "Settings"),
-    ("Ctrl+Plus / Minus / 0", "Zoom in / out / reset"),
-    ("F11", "Full screen"),
-];
-
 /// Files that could not be read, re-read from the catalog now and then.
 #[derive(Default)]
 pub struct Unreadable {
@@ -180,18 +164,13 @@ impl App {
                     Page::Ai => self.page_ai(ui, ctx),
                     Page::Playback => self.page_playback(ui),
                     Page::Updates => self.page_updates(ui, ctx),
-                    Page::Shortcuts => {
-                        egui::Grid::new("keys").num_columns(2).spacing([24.0, 6.0]).show(ui, |ui| {
-                            for (k, what) in KEYS {
-                                ui.label(RichText::new(os::keys(k)).strong());
-                                ui.label(*what);
-                                ui.end_row();
-                            }
-                        });
-                    }
+                    Page::Shortcuts => self.page_shortcuts(ui),
                 });
             });
         self.settings_page = open.then_some(page);
+        if !open || page != Page::Shortcuts {
+            (self.key_wait, self.key_note) = (None, String::new());
+        }
         if !open {
             self.remove_ask = None;
         }
@@ -338,9 +317,12 @@ impl App {
             Upd::Ready(v) => format!("{v} is ready to install."),
             Upd::Available(v) => format!("{v} is out. Sonem cannot replace itself in this folder{}", if cfg!(target_os = "macos") { "; move it to Applications." } else { "." }),
             Upd::Failed(e) => format!("Could not update: {e}"),
-            Upd::Latest => "This is the newest version.".into(),
+            Upd::Latest => "This is the newest version on GitHub.".into(),
         };
         ui.label(text);
+        if ui.link("See what changed in each version").clicked() {
+            os::open(sonem_core::update::PAGE);
+        }
         if let Upd::Ready(_) = st {
             if ui.button("Restart and update").clicked() {
                 self.restart_into_update(ctx);

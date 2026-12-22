@@ -78,3 +78,4 @@ from the command line.
 
 `sonem clip <id> <from> <to> [folder]` cuts a part (seconds) into a WAV without loss and prints its path;
 `sonem app clip <from> <to>` does it for the sound in the window.
+`sonem app keys` prints the shortcuts as JSON; `sonem app keys set loop Ctrl+L`, `keys export|import <file>` change them.

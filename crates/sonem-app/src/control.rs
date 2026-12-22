@@ -84,6 +84,9 @@ pub const HELP: &str = "app commands:
                              local AI apps and describing sounds
   fav [off]                  star the selection
   clip <from> <to> | off     cut a part of the selection (seconds) into a WAV and select it
+  keys [set <action> <keys...> | reset [action] | export <file> | import <file>]
+                             keyboard shortcuts; without anything it lists them as JSON
+  press <keys>               a pretend key press inside the window, e.g. press Ctrl+L
   mouse move|click <x> <y> | drag <x> <y> <x2> <y2>   a pretend mouse inside the window
   copy                       put the selected file on the clipboard
   settings [page|close]      open the settings window
