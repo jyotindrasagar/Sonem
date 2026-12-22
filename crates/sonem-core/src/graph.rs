@@ -34,7 +34,7 @@ pub fn row(s: &Sound) -> String {
     }
     let _ = write!(out, " | {}", fmt_dur(s.duration));
     if !s.musical_key.is_empty() {
-        let _ = write!(out, " | key {}", s.musical_key);
+        let _ = write!(out, " | key {}{}", s.musical_key, if s.key_guess { "?" } else { "" });
     }
     if !s.note.is_empty() {
         let _ = write!(out, " | note {}", s.note);

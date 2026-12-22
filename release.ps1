@@ -1,7 +1,12 @@
 ﻿<#
   Publishes a new Sonem version. Every installed copy picks it up by itself.
 
-    .\release.ps1 -Version 2.0.2 -Notes "What changed"
+    .\release.ps1 -Version 2.0.2 -Notes "What changed"                 Windows only
+    .\release.ps1 -Version 2.0.2 -Notes "What changed" -AllPlatforms   also macOS and Linux
+
+  Windows is released first. GitHub then adds the installer and, with
+  -AllPlatforms, the macOS and Linux versions (about 20 minutes). Copies on a
+  system that is left out keep their version. Keep PLATFORMS.md up to date.
 
   Steps: set the version, build, test, commit, tag vX.Y.Z, push, and create a
   GitHub release with SonemApp.exe, sonem.exe, AI_GUIDE.md and SHA256SUMS.txt
@@ -9,10 +14,12 @@
 #>
 param(
     [Parameter(Mandatory)][string]$Version,
-    [string]$Notes = ''
+    [string]$Notes = '',
+    [switch]$AllPlatforms
 )
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
+$env:RUSTUP_TOOLCHAIN = 'stable-x86_64-pc-windows-gnu'
 if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw 'Version must look like 2.0.2' }
 $env:Path = [Environment]::GetEnvironmentVariable('Path', 'User') + ';' + [Environment]::GetEnvironmentVariable('Path', 'Machine')
 if (git status --porcelain) { Write-Host 'Uncommitted changes will be included in the release commit.' }
@@ -46,4 +53,7 @@ $notesFile = Join-Path $out 'notes.md'
 [IO.File]::WriteAllText($notesFile, $Notes)
 gh release create "v$Version" (Join-Path $out 'SonemApp.exe') (Join-Path $out 'sonem.exe') (Join-Path $out 'AI_GUIDE.md') (Join-Path $out 'SHA256SUMS.txt') --title "Sonem $Version" --notes-file $notesFile
 if ($LASTEXITCODE) { throw 'gh release failed' }
+$platforms = if ($AllPlatforms) { 'windows linux mac' } else { 'windows' }
+gh workflow run build.yml -f "platforms=$platforms" -f "tag=v$Version"
+if ($LASTEXITCODE) { Write-Warning "The release is out, but GitHub did not start the build for: $platforms" }
 Write-Host "Released v$Version. Installed copies update on their next start (or: sonem update)."

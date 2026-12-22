@@ -81,19 +81,32 @@ pub fn bold(size: f32) -> FontId {
 }
 
 pub fn install(ctx: &egui::Context) {
-    // Segoe UI comes with Windows; egui's own font stays as the fallback.
     let mut f = FontDefinitions::default();
+    // The system's own font where it is known; egui's stays as the fallback.
     let base = f.families[&FontFamily::Proportional].clone();
-    let dir = std::path::PathBuf::from(std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into())).join("Fonts");
-    let mut load = |file: &str, key: &str| {
+    let win = std::path::PathBuf::from(std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into())).join("Fonts");
+    let mac = std::path::PathBuf::from("/System/Library/Fonts/Supplemental");
+    let linux = std::path::PathBuf::from("/usr/share/fonts");
+    let pairs = [
+        (win.join("segoeui.ttf"), win.join("seguisb.ttf")),
+        (mac.join("Arial.ttf"), mac.join("Arial Bold.ttf")),
+        (linux.join("truetype/ubuntu/Ubuntu-R.ttf"), linux.join("truetype/ubuntu/Ubuntu-M.ttf")),
+        (linux.join("truetype/noto/NotoSans-Regular.ttf"), linux.join("truetype/noto/NotoSans-Bold.ttf")),
+        (linux.join("noto/NotoSans-Regular.ttf"), linux.join("noto/NotoSans-Bold.ttf")),
+        (linux.join("google-noto/NotoSans-Regular.ttf"), linux.join("google-noto/NotoSans-Bold.ttf")),
+        (linux.join("truetype/dejavu/DejaVuSans.ttf"), linux.join("truetype/dejavu/DejaVuSans-Bold.ttf")),
+        (linux.join("TTF/DejaVuSans.ttf"), linux.join("TTF/DejaVuSans-Bold.ttf")),
+    ];
+    let found = pairs.iter().find(|p| p.0.is_file() && p.1.is_file());
+    let mut load = |file: Option<&std::path::PathBuf>, key: &str| {
         let mut list = base.clone();
-        if let Ok(d) = std::fs::read(dir.join(file)) {
+        if let Some(d) = file.and_then(|f| std::fs::read(f).ok()) {
             f.font_data.insert(key.into(), FontData::from_owned(d));
             list.insert(0, key.into());
         }
         list
     };
-    let (regular, semibold) = (load("segoeui.ttf", "segoe"), load("seguisb.ttf", "segoe-semibold"));
+    let (regular, semibold) = (load(found.map(|p| &p.0), "ui"), load(found.map(|p| &p.1), "ui-bold"));
     f.families.insert(FontFamily::Proportional, regular);
     f.families.insert(FontFamily::Name("bold".into()), semibold);
     ctx.set_fonts(f);
@@ -101,6 +114,8 @@ pub fn install(ctx: &egui::Context) {
     ctx.all_styles_mut(|s| {
         // Names are for looking at, not for copying: no text cursor over them.
         s.interaction.selectable_labels = false;
+        // Explanations wait until the mouse has rested on something for a while.
+        s.interaction.tooltip_delay = 3.0;
         s.spacing.item_spacing = Vec2::new(8.0, 5.0);
         s.spacing.button_padding = Vec2::new(11.0, 5.0);
         s.spacing.interact_size.y = 26.0;

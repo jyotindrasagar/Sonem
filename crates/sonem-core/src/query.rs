@@ -326,6 +326,13 @@ pub fn search(db: &Db, f: &Filter, sort: Sort, limit: usize, offset: usize) -> R
         Sort::Key => "s.musical_key='' , s.musical_key, s.note",
         Sort::Recent => "s.id DESC",
     };
+    // One tempo was asked for (`bpm:110`, the knob): the closest come first.
+    let order = match f.bpm {
+        Some((a, b)) if sort == Sort::Relevance && b - a <= 8.1 => format!("ABS(ROUND(s.bpm) - {:.1}), {order}", ((a + b) / 2.0).round()),
+        _ => order.to_string(),
+    };
+    // Sounds whose key is only guessed come after the sure ones.
+    let order = if f.key.is_some() && sort == Sort::Relevance { format!("COALESCE(s.key_conf,1)<0.3, {order}") } else { order };
     let join = if has_fts && sort == Sort::Relevance {
         // Re-run MATCH to rank: name and tags weigh most.
         p.push(p[0].clone());
@@ -414,6 +421,20 @@ pub fn roots(db: &Db, f: &Filter, minor: Option<bool>) -> Result<[i64; 12]> {
 mod tests {
     use super::*;
     /// The number on a piano key must be what a click on it finds.
+    #[test]
+    fn closest_tempo_first() {
+        let dir = std::env::temp_dir().join(format!("sonem-bpm-{}", std::process::id()));
+        let db = Db::open(&dir.join("t.db")).unwrap();
+        db.conn.execute_batch("INSERT INTO libraries(id,path,name,added) VALUES(1,'x','x',0)").unwrap();
+        for (i, b) in [107.7, 108.0, 111.2, 110.1, 109.0, 113.9].iter().enumerate() {
+            db.conn.execute("INSERT INTO sounds(lib_id,path,name,folder,ext,size,mtime,bpm) VALUES(1,?1,?1,'','wav',1,1,?2)", rusqlite::params![format!("p{i}"), b]).unwrap();
+        }
+        let got: Vec<f64> = search(&db, &Filter { bpm: Some((106.0, 114.0)), ..Default::default() }, Sort::Relevance, 10, 0).unwrap().iter().filter_map(|s| s.bpm).collect();
+        assert_eq!(got, [110.1, 111.2, 109.0, 107.7, 108.0, 113.9]);
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn root_counts_match_the_filter() {
         let dir = std::env::temp_dir().join(format!("sonem-roots-{}", std::process::id()));

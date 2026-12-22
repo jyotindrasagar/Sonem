@@ -126,6 +126,13 @@ pub fn worker_main() -> bool {
     if std::env::args().nth(1).as_deref() != Some(WORKER_ARG) {
         return false;
     }
+    #[cfg(unix)]
+    unsafe {
+        extern "C" {
+            fn nice(inc: i32) -> i32;
+        }
+        nice(10); // below-normal priority, as on Windows
+    }
     #[cfg(windows)]
     unsafe {
         extern "system" {

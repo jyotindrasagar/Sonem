@@ -1,0 +1,88 @@
+# Builds and tests Sonem on GitHub's machines. Started by hand or by release.ps1:
+#   gh workflow run build.yml -f platforms="linux mac"            only build and test
+#   gh workflow run build.yml -f platforms="linux mac windows" -f tag=v2.3.0   also add the files to that release
+name: Build
+run-name: Build ${{ inputs.platforms }} ${{ inputs.tag }}
+on:
+  workflow_dispatch:
+    inputs:
+      platforms:
+        description: "Any of: linux mac windows"
+        default: "linux mac"
+      tag:
+        description: "Release to add the files to (empty: only build)"
+        default: ""
+permissions:
+  contents: write
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+  TAG: ${{ inputs.tag }}
+  SONEM_NO_UPDATE: "1"
+
+jobs:
+  linux:
+    if: contains(inputs.platforms, 'linux')
+    runs-on: ubuntu-22.04 # an older one, so the program also runs on older systems
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: "${{ inputs.tag || github.sha }}" }
+      - run: sudo apt-get update && sudo apt-get install -y libasound2-dev libxkbcommon-x11-0 libwayland-dev pkg-config xvfb xclip libgl1-mesa-dri fonts-noto-core
+      - run: rustup toolchain install stable --profile minimal
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace --release
+      - run: cargo build --release
+      - run: bash packaging/linux/package.sh
+      - name: Start the packaged app
+        run: xvfb-run -a -s "-screen 0 1500x1000x24" bash packaging/smoke.sh dist/Sonem
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: linux, path: "dist/*.tar.gz\ndist/*.png\ndist/*.log" }
+      - if: env.TAG != ''
+        run: gh release upload "$TAG" dist/Sonem-linux-x86_64.tar.gz --clobber
+
+  mac:
+    if: contains(inputs.platforms, 'mac')
+    runs-on: macos-latest
+    timeout-minutes: 50
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: "${{ inputs.tag || github.sha }}" }
+      - run: rustup toolchain install stable --profile minimal && rustup target add x86_64-apple-darwin aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace --release --target aarch64-apple-darwin
+      - run: cargo build --release --target aarch64-apple-darwin --target x86_64-apple-darwin
+      - run: bash packaging/macos/package.sh
+      - name: Start the packaged app
+        run: bash packaging/smoke.sh dist/Sonem.app/Contents/MacOS
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: mac, path: "dist/*.zip\ndist/*.png\ndist/*.log" }
+      - if: env.TAG != ''
+        run: gh release upload "$TAG" dist/Sonem-macos.zip --clobber
+
+  # The programs themselves come from the release; this only wraps them in an installer.
+  windows:
+    if: contains(inputs.platforms, 'windows') && inputs.tag != ''
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: "${{ inputs.tag }}" }
+      - run: gh release download $env:TAG --dir dist/Sonem --pattern "*.exe" --pattern "AI_GUIDE.md" --pattern "SHA256SUMS.txt"
+      - name: Check the files
+        run: |
+          foreach ($l in Get-Content dist/Sonem/SHA256SUMS.txt) { $h, $f = $l -split '\s+'; if ((Get-FileHash "dist/Sonem/$f").Hash -ne $h) { throw "$f differs" } }
+      - run: choco install innosetup --no-progress -y
+      - run: '& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DVersion=$($env:TAG.TrimStart(''v''))" packaging\windows\sonem.iss'
+      - name: Install, run and uninstall it
+        run: |
+          Start-Process dist\Sonem-Setup.exe '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -Wait
+          $d = "$env:LOCALAPPDATA\Programs\Sonem"
+          & "$d\sonem.exe" doctor; if ($LASTEXITCODE) { throw 'does not run' }
+          Start-Process "$d\unins000.exe" '/VERYSILENT' -Wait
+          if (Test-Path "$d\SonemApp.exe") { throw 'still there' }
+      - run: gh release upload $env:TAG dist/Sonem-Setup.exe --clobber

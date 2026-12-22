@@ -5,7 +5,7 @@
 use anyhow::{bail, Result};
 use sonem_core::{
     db::Db,
-    enrich, graph, index,
+    ai, enrich, graph, index,
     query::{self, Filter, Sort},
     similar::{Aspects, Index},
 };
@@ -25,8 +25,11 @@ LIBRARIES
                                   --retry also tries unreadable files again
   sonem unreadable                list files that could not be analysed, with the reason
   sonem doctor [--repair]         check the catalog, libraries and unfinished work
-  sonem enrich [--model M] [--max N] [--url U]
-                                  one-time local-LLM descriptions/tags (Ollama)
+  sonem ai                        list local AI apps (Ollama, LM Studio, Jan...) and their models
+  sonem ai launch <app>           start an installed AI app
+  sonem enrich [--app A | --url U [--key K]] [--model M] [--max N] [--gentle]
+                                  one-time descriptions/tags by a local AI; default: the first app running;
+                                  --gentle takes breaks to keep the PC cool
   sonem export [dir]               write plain index files (MAP.md, sounds.tsv, hubs/*.md)
   sonem status                     progress of every stage
   sonem update [--check]           update Sonem from GitHub releases
@@ -41,7 +44,8 @@ LOOKUP (what an AI should use)
   sonem map                        everything in the catalog with counts
   sonem find <query> [--limit N] [--offset N] [--sort name|dur|bpm|key] [--json] [--paths]
   sonem node <id | tag:x | cat:X | inst:x | key:F# | note:F# | type:x | lib:x | folder:x>
-  sonem similar <id> [--k N] [--aspect spectrum,timbre,pitch,amplitude] [--same-type]
+  sonem clip <id> <from> <to> [folder]   cut a part (seconds) into a WAV without loss
+  sonem similar <id> [--k N] [--aspect tone,tune,tempo,length,loudness] [--same-type]
   sonem facets <query>             counts per type/category/instrument/key/kind/tag for a query
   sonem tree [lib] [folder]        browse the folder tree one level at a time
   sonem path <id>...               absolute file paths (to hand to other tools)
@@ -183,15 +187,39 @@ fn run() -> Result<()> {
             index::run(&db_path, a.num("--threads", 0), !a.has("--scan-only"), prog.clone(), |m| println!("{m}"))?;
             prog.stop.store(true, Relaxed);
         }
+        "ai" => {
+            if a.pos.first().is_some_and(|p| p == "launch") {
+                ai::launch(a.pos.get(1).map_or("ollama", |s| s.as_str()))?;
+                println!("starting; run `sonem ai` in a few seconds");
+                return Ok(());
+            }
+            for (id, s) in ai::look(|_| String::new()) {
+                let what = match s {
+                    ai::State::Missing => "not on this PC".into(),
+                    ai::State::Stopped => "installed, not running".into(),
+                    ai::State::NeedsKey => "running, wants a key".into(),
+                    ai::State::Running(m) => format!("running: {}", if m.is_empty() { "no models".into() } else { m.join(", ") }),
+                };
+                println!("{id}\t{what}");
+            }
+        }
         "enrich" => {
             let db = Db::open(&db_path)?;
-            let url = a.get("--url").unwrap_or(enrich::DEFAULT_URL).to_string();
+            let key = a.get("--key").unwrap_or("");
+            let link = match (a.get("--url"), a.get("--app")) {
+                (Some(u), _) => ai::Link::detect(u, key),
+                (_, Some(id)) => ai::link(id, key).ok_or_else(|| anyhow::anyhow!("unknown app '{id}'; see `sonem ai`"))?,
+                _ => {
+                    let up = ai::look(|_| String::new()).into_iter().find(|(_, s)| matches!(s, ai::State::Running(m) if !m.is_empty()));
+                    ai::link(up.ok_or_else(|| anyhow::anyhow!("no AI app with a model is running; see `sonem ai`"))?.0, key).unwrap()
+                }
+            };
             let model = match a.get("--model") {
                 Some(m) => m.to_string(),
-                None => enrich::models(&url)?.into_iter().next().ok_or_else(|| anyhow::anyhow!("no Ollama models installed"))?,
+                None => link.models()?.into_iter().next().ok_or_else(|| anyhow::anyhow!("that app has no models"))?,
             };
             let prog = index::Progress::default();
-            let n = enrich::run(&db, &url, &model, a.num("--max", usize::MAX), &prog, |m| eprintln!("{m}"))?;
+            let n = enrich::run(&db, &link, &model, a.num("--max", usize::MAX), a.has("--gentle"), &prog, |m| eprintln!("{m}"))?;
             println!("described {n} sounds with {model}");
         }
         "export" => {
@@ -261,6 +289,13 @@ fn run() -> Result<()> {
                     println!("{score:.2} {}", graph::row(&s));
                 }
             }
+        }
+        "clip" => {
+            let db = Db::open(&db_path)?;
+            let num = |i: usize| a.pos.get(i).and_then(|s| s.trim_start_matches('#').parse::<f64>().ok()).ok_or_else(|| anyhow::anyhow!("clip <id> <from> <to> [folder], in seconds"));
+            let s = db.sound(num(0)? as i64)?.ok_or_else(|| anyhow::anyhow!("no such sound"))?;
+            let dir = a.pos.get(3).map(std::path::PathBuf::from).unwrap_or_else(sonem_core::clip::default_dir);
+            println!("{}", sonem_core::clip::cut(std::path::Path::new(&s.path), num(1)?, num(2)?, &dir)?.0.display());
         }
         "facets" => {
             let db = Db::open(&db_path)?;

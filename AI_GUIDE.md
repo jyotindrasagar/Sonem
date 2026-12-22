@@ -44,7 +44,8 @@ breakdown by type/category/instrument/key/library, related tags, folders and
 a sample of sounds. Walk hub -> sound -> similar/variations -> hub.
 
 ## Similar sounds
-`sonem similar <id> --k 15 [--aspect pitch|spectrum|timbre|amplitude] [--same-type]`
+`sonem similar <id> --k 15 [--aspect tone,tune,tempo,length,loudness] [--same-type]`
+`sonem ai` lists local AI apps; `sonem enrich` describes sounds with one (`sonem app ai ...` does the same in the window).
 ranks by measured audio (spectrum, timbre, pitch, envelope), like Sononym.
 
 ## Without the CLI
@@ -69,8 +70,11 @@ through a local port (127.0.0.1:47820, `SONEM_PORT` to change). Every
 command replies with what the window now shows (query, filters, result rows,
 selection, playback), so no screen reading is needed:
 `sonem app search "rustle type:sfx"`, `sonem app select 123` (auditions it),
-`sonem app next`, `sonem app similar`, `sonem app stop`, `sonem app state`,
+`sonem app next`, `sonem app similar [id] [tone,tempo,...]`, `sonem app back`, `sonem app stop`, `sonem app state`,
 `sonem app add "D:\SFX\NewPack"`, `sonem app help`.
 `sonem app update` checks GitHub for a new version; `sonem app update now`
 installs a downloaded one and restarts the window. `sonem update` updates
 from the command line.
+
+`sonem clip <id> <from> <to> [folder]` cuts a part (seconds) into a WAV without loss and prints its path;
+`sonem app clip <from> <to>` does it for the sound in the window.

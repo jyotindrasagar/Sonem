@@ -1,27 +1,18 @@
-//! One-time enrichment with a local LLM (Ollama). The model sees names,
+//! One-time enrichment with a local AI app. The model sees names,
 //! folders and the measured audio facts, and writes a short description,
 //! tags and a category. Results are stored in the catalog; nothing here is
 //! needed afterwards for search, so the model only runs during indexing.
 
 use crate::db::Db;
 use crate::taxonomy::canon_tag;
-use anyhow::{Context, Result};
+use crate::ai::{Link, BATCH};
+use anyhow::Result;
 use rusqlite::params;
-use serde_json::{json, Value};
 use std::sync::atomic::Ordering::Relaxed;
-use std::time::Duration;
 
 use crate::index::Progress;
 
-pub const DEFAULT_URL: &str = "http://127.0.0.1:11434";
-const BATCH: usize = 12;
-
 const CATEGORIES: &str = "AMBIENCE, ANIMALS, BIRDS, CREATURES, CROWDS, DESIGNED, DESTRUCTION, DOORS, ELECTRICITY, EXPLOSIONS, FIGHT, FIRE, FOLEY, CLOTH, FOOTSTEPS, GLASS, GUNS, IMPACTS, MACHINES, MAGIC, METAL, MOVEMENT, PAPER, RAIN, ROCKS, SCIFI, SWOOSHES, USER INTERFACE, VEHICLES, VOICES, WATER, WEATHER, WOOD, DRUMS, PERCUSSION, BASS, SYNTH, KEYS, GUITAR, STRINGS, BRASS, WOODWIND, VOCALS, BELLS, MUSIC";
-
-pub fn models(url: &str) -> Result<Vec<String>> {
-    let v: Value = ureq::get(&format!("{url}/api/tags")).timeout(Duration::from_secs(5)).call()?.into_json()?;
-    Ok(v["models"].as_array().map(|a| a.iter().filter_map(|m| m["name"].as_str().map(String::from)).collect()).unwrap_or_default())
-}
 
 struct Item {
     id: i64,
@@ -31,14 +22,15 @@ struct Item {
 fn pending(db: &Db, limit: usize) -> Result<Vec<Item>> {
     let mut st = db.conn.prepare(
         "SELECT s.id, s.name, s.folder, l.name, s.duration, s.domain, s.category, s.instrument, s.kind,
-                s.bpm, s.musical_key, s.note, s.tonal, s.brightness, s.onset_rate, s.tags_text, s.description
+                s.bpm, s.musical_key, s.note, s.tonal, s.brightness, s.onset_rate, s.tags_text, s.description,
+                s.rms_db, s.attack_ms, s.low_ratio, s.high_ratio, s.peaks
          FROM sounds s JOIN libraries l ON l.id=s.lib_id
          WHERE s.enriched=0 AND s.analyzed>0 AND s.failed='' ORDER BY s.lib_id, s.folder, s.name LIMIT ?1",
     )?;
     let rows = st.query_map([limit as i64], |r| {
         let f = |i: usize| r.get::<_, Option<f64>>(i).map(|v| v.map(|x| format!("{x:.1}")).unwrap_or_default());
         let line = format!(
-            "id={} file=\"{}\" folder=\"{}/{}\" dur={}s guess={}/{}/{} kind={} bpm={} key={} note={} tonal={} brightness_hz={} onsets_per_s={} tags=[{}] meta=\"{}\"",
+            "id={} file=\"{}\" folder=\"{}/{}\" dur={}s guess={}/{}/{} kind={} bpm={} key={} note={} tonal={} brightness_hz={} onsets_per_s={} loudness_db={} attack_ms={} low={} high={} shape={} tags=[{}] meta=\"{}\"",
             r.get::<_, i64>(0)?,
             r.get::<_, String>(1)?,
             r.get::<_, String>(3)?,
@@ -54,6 +46,11 @@ fn pending(db: &Db, limit: usize) -> Result<Vec<Item>> {
             f(12)?,
             f(13)?,
             f(14)?,
+            f(17)?,
+            f(18)?,
+            f(19)?,
+            f(20)?,
+            shape(&r.get::<_, Option<Vec<u8>>>(21)?.unwrap_or_default()),
             r.get::<_, String>(15)?,
             r.get::<_, String>(16)?.chars().take(160).collect::<String>(),
         );
@@ -62,72 +59,80 @@ fn pending(db: &Db, limit: usize) -> Result<Vec<Item>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+/// How the level moves from start to end: ten digits, 9 the loudest moment.
+fn shape(peaks: &[u8]) -> String {
+    let max = peaks.iter().copied().max().unwrap_or(0) as usize;
+    if max == 0 || peaks.len() < 10 {
+        return String::new();
+    }
+    (0..10).map(|i| {
+        let part = &peaks[i * peaks.len() / 10..(i + 1) * peaks.len() / 10];
+        let top = part.iter().copied().max().unwrap_or(0) as usize;
+        char::from(b'0' + ((top * 9 + max / 2) / max) as u8)
+    }).collect()
+}
+
 fn prompt(items: &[Item]) -> String {
     format!(
         "You label sound-effect and music library files for a film sound editor.\n\
          For each file below, using its name, folder path and measured audio facts, return JSON:\n\
-         {{\"items\":[{{\"id\":<id>,\"description\":\"<max 18 words: what it sounds like, source, action, perspective>\",\
+         {{\"items\":[{{\"id\":<id>,\"description\":\"<20 to 35 words: what it is and what makes it; its character (bright or dark, soft or hard, clean or noisy); how it moves from start to end; what scene or edit it suits>\",\
          \"category\":\"<one of: {CATEGORIES}>\",\"tags\":[\"<3-8 lowercase single or two-word tags: source, material, action, mood, use>\"]}}]}}\n\
+         \"shape\" is the level from start to end, 0 silent to 9 loudest: 9310000000 is a hit that dies away, 0123456789 a riser. \
+         low and high are the shares of bass and treble. Say these things in plain words, never as numbers or field names.\n\
          Do not invent facts the name, folder and measurements do not support. Keep the given ids.\n\nFiles:\n{}",
         items.iter().map(|i| i.line.as_str()).collect::<Vec<_>>().join("\n")
     )
 }
 
-fn call(url: &str, model: &str, p: &str) -> Result<Value> {
-    let body = json!({
-        "model": model,
-        "prompt": p,
-        "format": "json",
-        "stream": false,
-        "think": false,
-        "options": {"temperature": 0.2, "num_ctx": 8192}
-    });
-    let v: Value = ureq::post(&format!("{url}/api/generate"))
-        .timeout(Duration::from_secs(600))
-        .send_json(body)
-        .context("Ollama request failed; is Ollama running?")?
-        .into_json()?;
-    let text = v["response"].as_str().unwrap_or("{}");
-    let parsed: Value = serde_json::from_str(text).or_else(|_| {
-        // Some models wrap JSON in prose; take the outermost object.
-        let a = text.find('{').unwrap_or(0);
-        let b = text.rfind('}').map(|b| b + 1).unwrap_or(text.len());
-        serde_json::from_str(&text[a..b])
-    })?;
-    Ok(parsed)
-}
-
-/// Describe every analysed, not yet described sound. Resumable.
-pub fn run(db: &Db, url: &str, model: &str, max: usize, prog: &Progress, log: impl Fn(String)) -> Result<usize> {
+/// Describe every analysed, not yet described sound. Resumable. `gentle` rests
+/// as long as it worked after each batch, which halves the load on the PC.
+pub fn run(db: &Db, ai: &Link, model: &str, max: usize, gentle: bool, prog: &Progress, log: impl Fn(String)) -> Result<usize> {
     let total: i64 = db.conn.query_row("SELECT COUNT(*) FROM sounds WHERE enriched=0 AND analyzed>0 AND failed=''", [], |r| r.get(0))?;
     prog.set_stage(&format!("Describing with {model}"), (total as u64).min(max as u64));
     let mut done = 0usize;
+    let (mut failed, mut misses) = (Vec::<i64>::new(), 0);
     while done < max && !prog.stopped() {
         let items = pending(db, BATCH.min(max - done))?;
         if items.is_empty() {
             break;
         }
-        let result = call(url, model, &prompt(&items));
-        let parsed = match result {
-            Ok(v) => v,
+        let began = std::time::Instant::now();
+        let answer = ai.ask(model, &prompt(&items)).and_then(|v| {
+            let arr = v["items"].as_array().or_else(|| v.as_array()).cloned().unwrap_or_default();
+            // Some models write the ids as text.
+            let arr: Vec<(i64, serde_json::Value)> = arr.into_iter().filter_map(|o| Some((o["id"].as_i64().or_else(|| o["id"].as_str()?.trim().parse().ok())?, o))).collect();
+            if items.iter().any(|i| arr.iter().any(|a| a.0 == i.id)) { Ok(arr) } else { Err(anyhow::anyhow!("the model did not describe the sounds it was given")) }
+        });
+        let arr = match answer {
+            Ok(a) => {
+                failed.clear();
+                a
+            }
             Err(e) => {
-                log(format!("batch failed: {e:#}"));
-                // Ollama itself is gone: leave the rest for a later run.
-                if models(url).is_err() {
-                    anyhow::bail!("Ollama stopped answering; run it again to continue");
+                log(format!("AI: {e:#}"));
+                // Set these aside so that one bad batch cannot stall the rest, but when
+                // it keeps failing the app or model is the problem: put them back and stop.
+                failed.extend(items.iter().map(|i| i.id));
+                let gone = !matches!(ai.state(), crate::ai::State::Running(_));
+                misses = if failed.len() == items.len() { 1 } else { misses + 1 };
+                let mark = if gone || misses >= 3 { 0 } else { 2 };
+                for id in &failed {
+                    db.conn.execute("UPDATE sounds SET enriched=?2 WHERE id=?1", [*id, mark])?;
                 }
-                // Mark as attempted so a bad batch cannot stall the queue.
-                for it in &items {
-                    db.conn.execute("UPDATE sounds SET enriched=2 WHERE id=?1", [it.id])?;
+                if gone {
+                    anyhow::bail!("the AI app stopped answering. Start it again to continue");
+                }
+                if mark == 0 {
+                    anyhow::bail!("{model} does not work for this: {e:#}. Try another model");
                 }
                 done += items.len();
                 continue;
             }
         };
-        let arr = parsed["items"].as_array().cloned().or_else(|| parsed.as_array().cloned()).unwrap_or_default();
         let tx = db.conn.unchecked_transaction()?;
         for it in &items {
-            let found = arr.iter().find(|o| o["id"].as_i64() == Some(it.id));
+            let found = arr.iter().find(|o| o.0 == it.id).map(|o| &o.1);
             if let Some(o) = found {
                 let desc = o["description"].as_str().unwrap_or("").trim().to_string();
                 tx.execute("UPDATE sounds SET ai_desc=?2, enriched=1 WHERE id=?1", params![it.id, desc])?;
@@ -159,6 +164,11 @@ pub fn run(db: &Db, url: &str, model: &str, max: usize, prog: &Progress, log: im
         }
         tx.commit()?;
         done += items.len();
+        let rest = began + began.elapsed() * 2;
+        while gentle && done < max && !prog.stopped() && std::time::Instant::now() < rest {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
     }
+    ai.unload(model);
     Ok(done)
 }

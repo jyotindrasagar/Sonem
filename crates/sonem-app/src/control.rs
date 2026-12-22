@@ -78,8 +78,13 @@ pub const HELP: &str = "app commands:
   browse folders|categories|off
   theme light|dark|windows
   window <1400x880>
-  similar [id]               list sounds similar to the selection
+  similar [id] [parts]       sounds similar to the selection; parts: tone,tune,tempo,length,loudness (default all)
+  back                       leave the similar list, back to the search before it
+  ai [look|launch <app>|use <app>|url <address>|model <name>|gentle on|off|start [count]]
+                             local AI apps and describing sounds
   fav [off]                  star the selection
+  clip <from> <to> | off     cut a part of the selection (seconds) into a WAV and select it
+  mouse move|click <x> <y> | drag <x> <y> <x2> <y2>   a pretend mouse inside the window
   copy                       put the selected file on the clipboard
   settings [page|close]      open the settings window
   screenshot [file.png]      save a picture of the window

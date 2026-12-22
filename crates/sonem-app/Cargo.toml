@@ -14,8 +14,15 @@ eframe = { version = "0.29", default-features = false, features = ["glow", "defa
 egui_extras = { version = "0.29", default-features = false, features = ["svg"] }
 rodio = { version = "0.19", default-features = false, features = [] }
 rfd = "0.15"
-drag = "2"
-raw-window-handle = "0.6"
 serde.workspace = true
 serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
 clipboard-win = { version = "5.5", features = ["std"] }
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+drag = "2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { version = "0.29", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
+

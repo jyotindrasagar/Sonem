@@ -2,9 +2,9 @@
 //! Everything is placed by hand on one canvas, following design/final-*.png.
 
 use super::*;
-use egui::{pos2, vec2, Align2, Pos2, Rect, Rounding, UiBuilder};
+use egui::{pos2, vec2, Align2, Color32, Pos2, Rect, Rounding, UiBuilder};
 use sonem_core::query::FolderNode;
-use soft::{bar_ink, button, icon, icon_button, ink, line, pill, surface, text, wave, Kind};
+use soft::{bar_ink, button, icon, icon_button, ink, line, logo, pill, surface, text, wave, Kind};
 use std::collections::{HashMap, HashSet};
 
 /// Things only the view needs to remember between frames.
@@ -46,11 +46,11 @@ pub fn nice(s: &str) -> String {
     c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
 }
 
-fn short_key(s: &Sound) -> String {
+pub fn short_key(s: &Sound) -> String {
     if s.musical_key.is_empty() { s.note.clone() } else { s.musical_key.replace(" minor", "m").replace(" major", "") }
 }
 
-fn dur(d: Option<f64>) -> String {
+pub fn dur(d: Option<f64>) -> String {
     match d {
         Some(d) if d >= 59.95 => format!("{}:{:02}", (d.round() / 60.0) as u32, d.round() as u32 % 60),
         Some(d) => format!("{d:.1}s"),
@@ -83,7 +83,8 @@ impl App {
                 self.browse(ui, at(100.0, 46.0, 248.0, bottom - 46.0 - 12.0), &p);
             }
             self.search_row(ui, ctx, at(x0, 46.0, mw, 46.0), &p);
-            self.filters(ui, at(x0, 110.0, mw, 128.0), &p);
+            let top = at(x0, 110.0, mw, 128.0);
+            if self.sims.is_empty() { self.filters(ui, top, &p) } else { self.similar_panel(ui, top, &p) }
             self.crumbs(ui, ctx, at(x0 + 6.0, 250.0, mw - 12.0, 26.0));
             self.list(ui, ctx, at(x0, 284.0, mw, (bottom - 284.0 - 8.0).max(40.0)), &p);
             self.dock(ui, ctx, at(18.0, bottom, w - 40.0, 102.0), &p);
@@ -92,8 +93,9 @@ impl App {
     }
 
     fn top_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, r: Rect, p: &Pal) {
-        text(ui.painter(), pos2(r.left() + 2.0, r.center().y), Align2::LEFT_CENTER, "Sonem", bold(16.0), p.blue);
-        area(ui, "menu", Rect::from_min_max(pos2(r.left() + 66.0, r.top()), pos2(r.left() + 420.0, r.bottom())), |ui| self.menu_bar(ui, ctx));
+        logo(ui, pos2(r.left() + 13.0, r.center().y), 24.0);
+        text(ui.painter(), pos2(r.left() + 33.0, r.center().y), Align2::LEFT_CENTER, "Sonem", bold(16.0), p.blue);
+        area(ui, "menu", Rect::from_min_max(pos2(r.left() + 97.0, r.top()), pos2(r.left() + 451.0, r.bottom())), |ui| self.menu_bar(ui, ctx));
         // Right end: an update to install, else what indexing is doing, else the last message.
         let mut right = r.right() - 2.0;
         let upd = self.upd.lock().unwrap().clone();
@@ -104,6 +106,13 @@ impl App {
                     self.restart_into_update(ctx);
                 }
                 right -= 206.0;
+            }
+            Upd::Available(v) => {
+                let b = Rect::from_min_max(pos2(right - 150.0, r.top()), pos2(right, r.bottom()));
+                if pill(ui, "update", b, "loop", &format!("Get {v}"), 13.0).on_hover_text("Open the download page").clicked() {
+                    os::open(sonem_core::update::PAGE);
+                }
+                right -= 166.0;
             }
             Upd::Downloading(v) => {
                 right = text(ui.painter(), pos2(right, r.center().y), Align2::RIGHT_CENTER, format!("Downloading {v}…"), font(12.5), p.muted).left() - 16.0;
@@ -148,7 +157,8 @@ impl App {
         let h = (step - 12.0).min(60.0);
         for (i, (key, ic, name)) in TYPES.into_iter().enumerate() {
             let on = if key.is_empty() { self.facets.domain.is_empty() } else { self.facets.domain.contains(key) };
-            if tile(ui, r.top() + i as f32 * step, h, ic, name, on).clicked() {
+            let tip = ["Every kind of sound", "Songs, loops and stems", "Effects: hits, whooshes, noises", "Effects with a pitch: drones, stings, bells", "Backgrounds: rooms, streets, weather", "Speech and voices"][i];
+            if tile(ui, r.top() + i as f32 * step, h, ic, name, on).on_hover_text(tip).clicked() {
                 self.facets.domain.clear();
                 if !key.is_empty() && !on {
                     self.facets.domain.insert(key.into());
@@ -156,7 +166,7 @@ impl App {
             }
         }
         let fav = self.facets.fav;
-        if tile(ui, r.bottom() - 2.0 * step + 12.0, h, if fav { "starred" } else { "star" }, "Starred", fav).clicked() {
+        if tile(ui, r.bottom() - 2.0 * step + 12.0, h, if fav { "starred" } else { "star" }, "Starred", fav).on_hover_text("Only the sounds you starred (Ctrl+D stars one)").clicked() {
             self.facets.fav = !fav;
         }
         let resp = tile(ui, r.bottom() - step + 12.0, h, "tape", "Browse", browse);
@@ -346,6 +356,7 @@ impl App {
             let on = fc.minor == Some(minor);
             let resp = button(ui, name, b, 17.0, on);
             text(ui.painter(), b.center(), Align2::CENTER_CENTER, name, bold(13.5), if on || resp.hovered() { p.blue } else { p.text });
+            let resp = resp.on_hover_text(if minor { "Only minor keys, which often sound sad or tense" } else { "Only major keys, which often sound happy or open" });
             if resp.clicked() {
                 fc.minor = if on { None } else { Some(minor) };
             }
@@ -353,10 +364,62 @@ impl App {
         let (k0, k1) = (mx + 74.0 + 16.0, r.right() - 8.0);
         let kx = |i: usize| pos2(k0 + (k1 - k0) * (i as f32 + 0.5) / 4.0, r.top() + 45.0);
         let l = fc.labels();
-        soft::knob(ui, "Tempo", kx(0), &mut fc.tempo, 0.0, &l[0], p.blue);
-        soft::knob(ui, "Length", kx(1), &mut fc.length, -1.0, &l[1], ORANGE);
-        soft::knob(ui, "Tone", kx(2), &mut fc.tone, -1.0, &l[2], TEAL);
-        soft::knob(ui, "Loudness", kx(3), &mut fc.loud, -1.0, &l[3], VIOLET);
+        soft::knob(ui, "Tempo", kx(0), &mut fc.tempo, 0.0, &l[0], p.blue, "How fast it is, in beats per minute. The closest come first, up to 4 BPM away.");
+        soft::knob(ui, "Length", kx(1), &mut fc.length, -1.0, &l[1], ORANGE, "How long it is. Left for shorter, right for longer.");
+        soft::knob(ui, "Tone", kx(2), &mut fc.tone, -1.0, &l[2], TEAL, "How it sounds. Left for dark and dull, right for bright and sharp.");
+        soft::knob(ui, "Loudness", kx(3), &mut fc.loud, -1.0, &l[3], VIOLET, "How loud it is on average. Left for quiet, right for loud.");
+    }
+
+    /// Takes the place of the filters while similar sounds are listed: the way
+    /// back, the sound everything is compared with, and what counts.
+    fn similar_panel(&mut self, ui: &mut egui::Ui, r: Rect, p: &Pal) {
+        surface(ui.painter(), r, 22.0, Kind::Raised, p.bg);
+        let (on, values, sound) = { let s = self.sims.last().unwrap(); (s.on, s.values(), s.sound.clone()) };
+        let c = pos2(r.left() + 48.0, r.center().y - 9.0);
+        let back = icon_button(ui, "back", c, 52.0, false, "Back to where you were (Alt+Left)").clicked();
+        text(ui.painter(), c + vec2(0.0, 42.0), Align2::CENTER_CENTER, "Back", bold(13.0), p.text);
+
+        // Six tiles on the right, the sound in the room that is left.
+        let step = ((r.width() - 300.0) / 6.0).clamp(74.0, 104.0);
+        let x0 = r.right() - 14.0 - 6.0 * step;
+        let left = r.left() + 96.0;
+        let w = x0 - left - 22.0;
+        let y = r.center().y;
+        text(ui.painter(), pos2(left, y - 27.0), Align2::LEFT_CENTER, "Sounds like", font(12.5), p.muted);
+        line(ui.painter(), pos2(left, y - 3.0), w, &sound.name, bold(17.0), p.text);
+        let kind = nice(if sound.category.is_empty() { domain_label(&sound.domain) } else { &sound.category });
+        line(ui.painter(), pos2(left, y + 21.0), w, &format!("{kind}, {}", sound.folder.rsplit('/').next().unwrap_or("")).trim_end_matches(", ").to_string(), font(13.0), p.muted);
+
+        let grab = Rect::from_min_max(pos2(left, y - 38.0), pos2(left + w, y + 34.0));
+        let resp = ui.interact(grab, ui.id().with("grab-source"), Sense::drag()).on_hover_cursor(egui::CursorIcon::Grab);
+        if resp.drag_started() {
+            self.pending_drag = Some(PathBuf::from(&sound.path));
+        }
+        resp.on_hover_text("Drag the whole file into another program");
+
+        let all = on == [false; 5];
+        let mut hit = None;
+        const ICONS: [&str; 6] = ["sim", "eq", "piano", "metro", "span", "vol"];
+        const TIPS: [&str; 6] = ["Compare everything at once", "The character of the sound: bright, dark, noisy, smooth", "The key and the notes in it", "The speed; half and double speed also fit", "How long it is", "How loud it is"];
+        for i in 0..6 {
+            let b = Rect::from_min_size(pos2(x0 + i as f32 * step + 5.0, r.top() + 16.0), vec2(step - 10.0, 96.0));
+            let (name, value, sel) = if i == 0 { ("All", Some("Everything".to_string()), all) } else { (similar::PARTS[i - 1].0, values[i - 1].clone(), on[i - 1]) };
+            let known = value.is_some();
+            let resp = if known { button(ui, ("part", i), b, 18.0, sel) } else { ui.interact(b, ui.id().with(("part", i)), Sense::hover()) };
+            let fade = |c: Color32| if known { c } else { c.gamma_multiply(0.45) };
+            icon(ui, pos2(b.center().x, b.top() + 27.0), 25.0, ICONS[i], if known { ink(p, &resp, sel) } else { fade(p.icon) });
+            text(ui.painter(), pos2(b.center().x, b.top() + 57.0), Align2::CENTER_CENTER, name, bold(13.5), if sel { p.blue } else { fade(p.text) });
+            text(ui.painter(), pos2(b.center().x, b.top() + 76.0), Align2::CENTER_CENTER, value.unwrap_or("Unknown".into()), font(12.0), fade(p.muted));
+            if resp.on_hover_text(if known { TIPS[i] } else { "Not known for this sound" }).clicked() {
+                hit = Some(i);
+            }
+        }
+        if let Some(i) = hit {
+            self.toggle_part(i.checked_sub(1));
+        }
+        if back {
+            self.back();
+        }
     }
 
     /// Where the list comes from, each part clickable, then the chosen values.
@@ -366,13 +429,10 @@ impl App {
             ui.set_clip_rect(r.expand(2.0));
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 7.0;
-                if let Some(t) = self.data.title.clone() {
+                if let Some(t) = self.sims.last().map(|s| format!("Closest matches first, by {}", s.describe())) {
                     let (b, _) = ui.allocate_exact_size(vec2(18.0, 20.0), Sense::hover());
                     icon(ui, b.center(), 17.0, "sim", p.blue);
                     ui.label(RichText::new(t).font(bold(13.5)).color(p.text));
-                    if ui.button("Back to search").clicked() {
-                        self.request(true);
-                    }
                     return;
                 }
                 let mut path: Vec<(String, Option<String>, Option<String>)> = vec![("All sounds".into(), None, None)];
@@ -439,6 +499,13 @@ impl App {
             }
         }
         let mut todo: Option<(usize, Option<Act>)> = None;
+        // In a similar list the compared values stand out.
+        let mut parts = self.sims.last().filter(|_| self.data.similar.is_some()).map_or([false; 5], |s| s.on);
+        // So does what a knob or the piano asks for.
+        parts[2] |= self.facets.tempo >= soft::REST;
+        parts[1] |= !self.facets.roots.is_empty();
+        parts[3] |= self.facets.length.abs() >= soft::REST;
+        let hot = |i: usize, c: Color32| if parts[i] { p.blue } else { c };
         let mut drag = None;
         let out = area(ui, "list", r, |ui| {
             // Room for the shadows at the sides, but nothing over the line above.
@@ -463,21 +530,46 @@ impl App {
                         icon(ui, pos2(name.right() + 13.0, y), 13.0, "starred", ORANGE);
                     }
                     let x = b.right() - 14.0;
-                    text(ui.painter(), pos2(x, y), Align2::RIGHT_CENTER, dur(s.duration), font(13.5), p.text);
+                    text(ui.painter(), pos2(x, y), Align2::RIGHT_CENTER, dur(s.duration), font(13.5), hot(3, p.text));
                     if let Some(bpm) = s.bpm {
-                        text(ui.painter(), pos2(x - 54.0, y), Align2::RIGHT_CENTER, format!("{bpm:.0}"), font(13.5), p.muted);
+                        text(ui.painter(), pos2(x - 54.0, y), Align2::RIGHT_CENTER, format!("{bpm:.0}"), font(13.5), hot(2, p.muted));
                     }
                     let k = short_key(&s);
-                    if !k.is_empty() {
-                        let kb = Rect::from_center_size(pos2(x - 116.0, y), vec2(48.0, 25.0));
-                        surface(ui.painter(), kb, 9.0, Kind::Well, p.well);
-                        text(ui.painter(), kb.center(), Align2::CENTER_CENTER, k, bold(13.0), p.text);
+                    let kb = Rect::from_center_size(pos2(x - 116.0, y), vec2(48.0, 25.0));
+                    if k.is_empty() {
+                        text(ui.painter(), kb.center(), Align2::CENTER_CENTER, "–", font(13.0), p.muted.gamma_multiply(0.6));
+                    } else {
+                        // Filled when asked for, tinted otherwise, so keys are easy to run down the list.
+                        let on = parts[1] && !s.key_guess;
+                        let k = if s.key_guess { format!("{k}?") } else { k };
+                        ui.painter().rect_filled(kb, Rounding::same(9.0), if on { p.blue } else { if s.key_guess { p.well } else { p.blue.gamma_multiply(if p.dark { 0.22 } else { 0.14 }) } });
+                        text(ui.painter(), kb.center(), Align2::CENTER_CENTER, k, bold(13.5), if on { Color32::WHITE } else if s.key_guess { p.muted } else { p.blue });
                     }
                     let mut wx = x - 156.0;
-                    if sel || hover {
+                    if let Some(l) = self.data.similar.as_ref().and_then(|l| l.get(i)) {
+                        // How alike, as a number and a short bar.
+                        let origin = self.sims.last().is_some_and(|o| o.sound.id == s.id);
+                        let t = if origin { "This one".into() } else { format!("{:.0}%", l * 100.0) };
+                        text(ui.painter(), pos2(wx - 26.0, y - 5.0), Align2::CENTER_CENTER, t, bold(12.5), if origin { p.muted } else { p.blue });
+                        let bar = Rect::from_center_size(pos2(wx - 26.0, y + 8.0), vec2(44.0, 4.0));
+                        ui.painter().rect_filled(bar, Rounding::same(2.0), p.well_lo);
+                        ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2(44.0 * l, 4.0)), Rounding::same(2.0), if origin { p.muted } else { p.blue });
+                        wx -= 66.0;
+                    }
+                    if sel || hover || self.sims.last().is_some_and(|o| o.sound.id == s.id) {
                         let sb = Rect::from_center_size(pos2(wx - 45.0, y), vec2(90.0, 28.0));
-                        if pill(ui, ("sim", i), sb, "sim", "Similar", 13.0).on_hover_text("Find sounds that sound like this one").clicked() {
-                            todo = Some((i, Some(Act::Similar)));
+                        let kind = match self.data.similar.as_ref().and_then(|l| l.get(i)) {
+                            None => soft::SimKind::Offer,
+                            Some(_) if self.sims.last().is_some_and(|o| o.sound.id == s.id) => soft::SimKind::Source,
+                            Some(l) => soft::SimKind::Match(*l),
+                        };
+                        let (act, tip) = match kind {
+                            soft::SimKind::Source => (Act::Back, "Everything here is compared with this one. Click to go back."),
+                            soft::SimKind::Match(_) => (Act::Similar, "The more the circles overlap, the closer it is. Click to find sounds like this one instead."),
+                            soft::SimKind::Offer => (Act::Similar, "Find sounds that sound like this one"),
+                        };
+                        if soft::sim_button(ui, ("sim", i, s.id), sb, kind).on_hover_text(tip).clicked() {
+                            todo = Some((i, Some(act)));
                         }
                         wx -= 104.0;
                     }
@@ -492,7 +584,7 @@ impl App {
                         drag = Some(i);
                     }
                     resp.context_menu(|ui| {
-                        for (t, a) in [("Find similar", Act::Similar), ("Copy file", Act::Copy), ("Star / unstar", Act::Star), ("Details and tags…", Act::Tags), ("Show in Explorer", Act::Reveal)] {
+                        for (t, a) in [("Find similar", Act::Similar), ("Copy file", Act::Copy), ("Star / unstar", Act::Star), ("Details and tags…", Act::Tags), (if cfg!(target_os = "macos") { "Show in Finder" } else { "Show in folder" }, Act::Reveal)] {
                             if ui.button(t).clicked() {
                                 todo = Some((i, Some(a)));
                                 ui.close_menu();
@@ -568,7 +660,7 @@ impl App {
         });
         let s = self.selected().cloned();
         let fav = s.as_ref().is_some_and(|s| s.favorite);
-        for (name, on, tip, act) in [("copy", false, "Copy the file (Ctrl+C)", Act::Copy), ("loop", self.set.looping, "Loop (Ctrl+L)", Act::Loop), (if fav { "starred" } else { "star" }, fav, "Star (Ctrl+D)", Act::Star)] {
+        for (name, on, tip, act) in [("copy", false, if self.part().is_some() { "Copy the selected part as a file (Ctrl+C)" } else { "Copy the file (Ctrl+C)" }, Act::Copy), ("loop", self.set.looping, "Loop (Ctrl+L)", Act::Loop), (if fav { "starred" } else { "star" }, fav, "Star (Ctrl+D)", Act::Star)] {
             bx -= 55.0;
             if icon_button(ui, name, pos2(bx, y), 40.0, on, tip).clicked() {
                 self.act(ctx, act);
@@ -590,32 +682,22 @@ impl App {
         info.extend(Some(short_key(&s)).filter(|k| !k.is_empty()));
         info.extend(s.bpm.map(|b| format!("{b:.0} BPM")));
         info.push(dur(s.duration));
+        if let Some((a, b)) = self.part() {
+            info = vec![format!("{} to {}", crate::clip::clock(a), crate::clip::clock(b))];
+        }
         line(ui.painter(), pos2(nx, y + 13.0), nw, &info.join(", "), font(13.5), p.muted);
         let grab = Rect::from_min_max(pos2(nx, y - 26.0), pos2(nx + nw, y + 28.0));
         let resp = ui.interact(grab, ui.id().with("grab"), Sense::drag()).on_hover_cursor(egui::CursorIcon::Grab);
         if resp.drag_started() {
             self.pending_drag = Some(PathBuf::from(&s.path));
         }
-        resp.on_hover_text(format!("{}\nDrag into another program", s.path));
+        resp.on_hover_text(format!("{}\nDrag the whole file into another program", s.path));
 
         let wr = Rect::from_min_max(pos2(nx + nw + 18.0, y - 32.0), pos2(sim.left() - 22.0, y + 32.0));
         if wr.width() < 40.0 {
             return;
         }
-        let d = s.duration.unwrap_or(0.0);
-        let played = self.player.position().filter(|_| d > 0.0).map(|t| (t / d) as f32);
-        if let Some(w) = &self.wave {
-            wave(ui.painter(), wr, &w.peaks, played, p.wave, p.blue, 5.0);
-        }
-        let resp = ui.interact(wr, ui.id().with("seek"), Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::PointingHand);
-        if let (true, Some(m)) = (resp.clicked() || resp.dragged(), resp.interact_pointer_pos()) {
-            let t = ((m.x - wr.left()) / wr.width()).clamp(0.0, 1.0) as f64 * d;
-            if self.player.position().is_some() {
-                self.player.seek(t);
-            } else {
-                self.player.play(std::path::Path::new(&s.path), t, d);
-            }
-        }
+        self.wave_strip(ui, wr, &s, p);
     }
 
     fn tag_window(&mut self, ctx: &egui::Context) {

@@ -20,6 +20,7 @@ pub enum Act {
     Stop,
     Loop,
     Similar,
+    Back,
     Star,
     Tags,
     Favorites,
@@ -46,6 +47,7 @@ const GLOBAL: &[(Modifiers, Key, Act)] = &[
     (Modifiers::COMMAND, Key::D, Act::Star),
     (Modifiers::COMMAND, Key::B, Act::Sidebar),
     (Modifiers::ALT, Key::Backspace, Act::ClearAll),
+    (Modifiers::ALT, Key::ArrowLeft, Act::Back),
     (Modifiers::NONE, Key::F11, Act::FullScreen),
 ];
 
@@ -55,6 +57,9 @@ impl App {
             if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(*m, *k))) {
                 self.act(ctx, *act);
             }
+        }
+        if ctx.input(|i| i.pointer.button_clicked(egui::PointerButton::Extra1)) {
+            self.back(); // the mouse's own Back button
         }
         if ctx.wants_keyboard_input() {
             return;
@@ -67,7 +72,9 @@ impl App {
         if space {
             self.act(ctx, Act::PlayPause);
         }
-        if esc {
+        if esc && self.clip.is_some() {
+            self.clip = None;
+        } else if esc {
             self.act(ctx, Act::Stop);
         }
     }
@@ -99,6 +106,7 @@ impl App {
                     self.similar(id);
                 }
             }
+            Act::Back => self.back(),
             Act::Star => {
                 if let Some(on) = self.selected().map(|s| !s.favorite) {
                     self.star(on);
@@ -117,8 +125,8 @@ impl App {
             }
             Act::CrashLog => open_text(&sonem_core::data_dir().join("crash.log")),
             Act::Guide => {
-                if let Ok(d) = sonem_core::update::install_dir() {
-                    open_text(&d.join("AI_GUIDE.md"));
+                if let Ok(p) = sonem_core::update::guide() {
+                    open_text(&p);
                 }
             }
             Act::CheckUpdate => {
@@ -133,7 +141,7 @@ impl App {
         let has_sel = self.selected().is_some();
         let crash = sonem_core::data_dir().join("crash.log");
         let mut item = |ui: &mut egui::Ui, on: bool, text: &str, keys: &str, act: Act| {
-            if ui.add_enabled(on, egui::Button::new(text).shortcut_text(keys)).clicked() {
+            if ui.add_enabled(on, egui::Button::new(text).shortcut_text(os::keys(keys))).clicked() {
                 hit = Some(act);
                 ui.close_menu();
             }
@@ -145,6 +153,7 @@ impl App {
                 item(ui, true, "Add library folders…", "Ctrl+O", Act::AddFolders);
                 item(ui, true, "Libraries…", "", Act::Settings(Page::Libraries));
                 item(ui, true, "Index now", "", Act::Index);
+                item(ui, true, "Describe sounds with AI…", "", Act::Settings(Page::Ai));
                 ui.separator();
                 item(ui, true, "Settings", "Ctrl+,", Act::Settings(Page::Libraries));
                 ui.separator();
@@ -153,7 +162,7 @@ impl App {
             ui.menu_button("Edit", |ui| {
                 ui.set_min_width(230.0);
                 item(ui, has_sel, "Copy file", "Ctrl+C", Act::Copy);
-                item(ui, has_sel, "Show in Explorer", "", Act::Reveal);
+                item(ui, has_sel, &format!("Show in {}", os::FILES), "", Act::Reveal);
                 item(ui, has_sel, "Star / unstar", "Ctrl+D", Act::Star);
                 item(ui, has_sel, "Details and tags…", "", Act::Tags);
                 ui.separator();
@@ -166,6 +175,7 @@ impl App {
                 item(ui, true, "Play a random sound", "Ctrl+Shift+Space", Act::Random);
                 item(ui, true, "Stop", "Escape", Act::Stop);
                 item(ui, has_sel, "Find similar sounds", "", Act::Similar);
+                item(ui, !self.sims.is_empty(), "Back from similar", "Alt+Left", Act::Back);
                 ui.separator();
                 item(ui, true, &tick(self.set.looping, "Loop"), "Ctrl+L", Act::Loop);
                 ui.checkbox(&mut self.set.autoplay, "Play when selected");
@@ -178,7 +188,7 @@ impl App {
                 item(ui, true, &tick(self.set.sidebar, "Browse panel"), "Ctrl+B", Act::Sidebar);
                 ui.separator();
                 for (l, name) in settings::LOOKS {
-                    if ui.radio(self.set.look == l, if l == settings::Look::Windows { "Look: same as Windows".into() } else { format!("{name} look") }).clicked() {
+                    if ui.radio(self.set.look == l, if l == settings::Look::Windows { "Look: same as the system".into() } else { format!("{name} look") }).clicked() {
                         self.set.look = l;
                         self.apply_theme(ctx);
                         ui.close_menu();
@@ -210,5 +220,5 @@ impl App {
 }
 
 fn open_text(p: &std::path::Path) {
-    let _ = std::process::Command::new("notepad").arg(p).spawn();
+    os::open_text(p);
 }

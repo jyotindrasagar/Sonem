@@ -50,6 +50,8 @@ fn write_one(conn: &Connection, o: &Outcome) -> Result<()> {
         }
         Outcome::Ok { id, dec, a, l } => {
             let feats: Vec<u8> = a.features.iter().flat_map(|f| f.to_le_bytes()).collect();
+            let guess = if l.key.is_empty() && ["music", "tonal_sfx"].contains(&l.domain.as_str()) && dec.duration > 4.0 { crate::db::guess_from(&feats) } else { None };
+            let (key, key_conf) = guess.map_or((l.key.clone(), l.key_conf), |k| (k, crate::music::GUESS));
             let hit = conn.prepare_cached(
                 "UPDATE sounds SET analyzed=?2, failed='', duration=?3, sr=?4, channels=?5, bits=?6,
                    domain=?7, category=?8, subcategory=?9, instrument=?10, kind=?11, bpm=?12, bpm_conf=?13,
@@ -73,8 +75,8 @@ fn write_one(conn: &Connection, o: &Outcome) -> Result<()> {
                     l.kind,
                     l.bpm,
                     l.bpm_conf,
-                    l.key,
-                    l.key_conf,
+                    key,
+                    key_conf,
                     // A note only means something for pitched material.
                     if a.pitch_conf > 0.35 && a.tonal > 0.4 { a.note.as_str() } else { "" },
                     a.pitch_hz,

@@ -1,8 +1,10 @@
 //! Sonem core: library indexing, audio analysis, tagging, query language,
 //! similarity and the AI-facing graph view of the catalog.
 
+pub mod ai;
 pub mod analyze;
 pub mod classify;
+pub mod clip;
 pub mod db;
 pub mod decode;
 pub mod enrich;
@@ -26,12 +28,19 @@ pub const AUDIO_EXTS: &[&str] = &[
     "bwf", "opus", "wv",
 ];
 
-/// Where the catalog lives. `SONEM_DATA` overrides; otherwise a `Data` folder
-/// beside the executable keeps the app portable and lets the CLI and the GUI
-/// share one database when they sit in the same folder.
+/// Where the catalog lives. `SONEM_DATA` overrides. On Windows it is a `Data`
+/// folder beside the program, which keeps the app portable; elsewhere programs
+/// cannot write there, so it is the user's own data folder.
 pub fn data_dir() -> PathBuf {
     if let Ok(p) = std::env::var("SONEM_DATA") {
         return PathBuf::from(p);
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    if cfg!(target_os = "macos") {
+        return home.join("Library/Application Support/Sonem");
+    }
+    if cfg!(unix) {
+        return std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or(home.join(".local/share")).join("sonem");
     }
     std::env::current_exe()
         .ok()

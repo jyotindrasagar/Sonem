@@ -85,7 +85,7 @@ struct Info {
 }
 
 /// Open a file and find out its format.
-fn probe(path: &Path) -> Result<ProbeResult> {
+pub(crate) fn probe(path: &Path) -> Result<ProbeResult> {
     let file = File::open(path)?;
     anyhow::ensure!(file.metadata()?.len() > 0, "empty file");
     let mut hint = Hint::new();

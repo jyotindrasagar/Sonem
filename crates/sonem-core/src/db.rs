@@ -129,11 +129,26 @@ pub struct Sound {
     pub tags: String,
     pub desc: String,
     pub favorite: bool,
+    /// The key is only a guess.
+    pub key_guess: bool,
 }
 
 pub const SOUND_COLS: &str = "s.id, l.name, s.path, s.folder, s.name, s.ext, s.duration, s.sr, s.channels, \
     s.domain, s.category, s.instrument, s.kind, s.bpm, s.musical_key, s.note, s.tonal, s.rms_db, s.tags_text, \
-    CASE WHEN s.ai_desc<>'' THEN s.ai_desc ELSE s.description END, s.favorite";
+    CASE WHEN s.ai_desc<>'' THEN s.ai_desc ELSE s.description END, s.favorite, COALESCE(s.key_conf,1)<0.3 AND s.musical_key<>''";
+
+/// The likely key of a stored feature vector.
+pub fn guess_from(features: &[u8]) -> Option<String> {
+    use crate::analyze::{F_CHROMA, F_LEN};
+    if features.len() != F_LEN * 4 {
+        return None;
+    }
+    let mut c = [0f64; 12];
+    for (i, b) in features[F_CHROMA * 4..(F_CHROMA + 12) * 4].chunks_exact(4).enumerate() {
+        c[i] = f32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64;
+    }
+    crate::music::guess_key(&c)
+}
 
 pub fn sound_from_row(r: &rusqlite::Row) -> rusqlite::Result<Sound> {
     Ok(Sound {
@@ -158,6 +173,7 @@ pub fn sound_from_row(r: &rusqlite::Row) -> rusqlite::Result<Sound> {
         tags: r.get(18)?,
         desc: r.get(19)?,
         favorite: r.get::<_, i64>(20)? != 0,
+        key_guess: r.get::<_, i64>(21)? != 0,
     })
 }
 
@@ -169,7 +185,30 @@ impl Db {
         let conn = Connection::open(path).with_context(|| format!("open {}", path.display()))?;
         conn.busy_timeout(std::time::Duration::from_secs(30))?;
         conn.execute_batch(SCHEMA).with_context(|| format!("the catalog {} cannot be read", path.display()))?;
-        Ok(Self { conn })
+        let db = Self { conn };
+        // A catalog opened for the first time by this version; worth trying again if it fails.
+        let _ = db.fill_in_keys();
+        Ok(db)
+    }
+
+    /// Give music without a trusted key its likely one, from the stored notes. Runs once.
+    fn fill_in_keys(&self) -> Result<()> {
+        let v: i64 = self.conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if v >= 1 {
+            return Ok(());
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        let found: Vec<(i64, String)> = {
+            let mut st = tx.prepare("SELECT id, features FROM sounds WHERE musical_key='' AND domain IN ('music','tonal_sfx') AND duration>4 AND features IS NOT NULL")?;
+            let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
+            rows.flatten().filter_map(|(id, b)| Some((id, guess_from(&b)?))).collect()
+        };
+        for (id, k) in found {
+            tx.execute("UPDATE sounds SET musical_key=?2, key_conf=?3 WHERE id=?1", params![id, k, crate::music::GUESS])?;
+        }
+        tx.execute_batch("PRAGMA user_version=1")?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn open_default() -> Result<Self> {

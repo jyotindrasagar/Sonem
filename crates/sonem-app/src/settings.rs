@@ -11,7 +11,7 @@ pub enum Look {
     Windows,
 }
 
-pub const LOOKS: [(Look, &str); 3] = [(Look::Light, "Light"), (Look::Dark, "Dark"), (Look::Windows, "Same as Windows")];
+pub const LOOKS: [(Look, &str); 3] = [(Look::Light, "Light"), (Look::Dark, "Dark"), (Look::Windows, "Same as the system")];
 
 impl Look {
     pub fn parse(s: &str) -> Option<Look> {
@@ -36,7 +36,16 @@ pub struct Settings {
     pub pause_in_background: bool,
     pub auto_update: bool,
     pub use_ai: bool,
+    /// Which AI app describes sounds, see `sonem_core::ai::APPS`.
+    pub ai_app: String,
     pub ai_model: String,
+    /// Address of an app that is not in the list.
+    pub ai_url: String,
+    /// Access keys per app, encrypted for this user on Windows.
+    pub ai_keys: std::collections::BTreeMap<String, String>,
+    pub ai_gentle: bool,
+    /// Where cut parts are stored; empty means the usual place.
+    pub clip_dir: String,
     pub sidebar: bool,
     pub on_top: bool,
     pub look: Look,
@@ -55,7 +64,12 @@ impl Default for Settings {
             pause_in_background: false,
             auto_update: true,
             use_ai: false,
+            ai_app: String::new(),
             ai_model: String::new(),
+            ai_url: String::new(),
+            ai_keys: Default::default(),
+            ai_gentle: false,
+            clip_dir: String::new(),
             sidebar: true,
             on_top: false,
             look: Look::Light,
@@ -82,7 +96,14 @@ impl Settings {
         let f = Self::file();
         let tmp = f.with_extension("json.tmp");
         if let Ok(t) = serde_json::to_string_pretty(self) {
-            if std::fs::write(&tmp, t).is_ok() {
+            let ok = std::fs::write(&tmp, t).is_ok();
+            #[cfg(unix)]
+            {
+                // It may hold access keys: only for this user.
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+            }
+            if ok {
                 let _ = std::fs::rename(&tmp, &f);
             }
         }
@@ -114,11 +135,12 @@ const KEYS: &[(&str, &str)] = &[
     ("Up / Down", "Previous / next sound"),
     ("Space", "Play / pause"),
     ("Ctrl+Shift+Space", "Play a random sound from the results"),
-    ("Escape", "Stop"),
+    ("Escape", "Let go of the selected part, else stop"),
     ("Ctrl+L", "Loop on / off"),
-    ("Ctrl+C", "Copy the sound file (paste it in Explorer, Premiere…)"),
+    ("Ctrl+C", "Copy the sound file (paste it in a folder, Premiere…)"),
     ("Ctrl+F or Ctrl+K", "Search"),
     ("Alt+Backspace", "Clear search and filters"),
+    ("Alt+Left", "Back from similar sounds"),
     ("Ctrl+D", "Star / unstar"),
     ("Ctrl+Shift+F", "Show favorites only"),
     ("Ctrl+B", "Show / hide the sidebar"),
@@ -142,8 +164,8 @@ impl App {
         egui::Window::new("Settings")
             .open(&mut open)
             .collapsible(false)
-            .default_size([660.0, 440.0])
-            .default_pos(ctx.screen_rect().center() - Vec2::new(320.0, 230.0))
+            .default_size([660.0, 520.0])
+            .default_pos(ctx.screen_rect().center() - Vec2::new(330.0, 280.0))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     for (p, name) in PAGES {
@@ -151,7 +173,7 @@ impl App {
                     }
                 });
                 ui.separator();
-                egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(360.0).show(ui, |ui| match page {
+                egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(470.0).show(ui, |ui| match page {
                     Page::Libraries => self.page_libraries(ui, ctx),
                     Page::Look => self.page_look(ui, ctx),
                     Page::Index => self.page_index(ui, ctx),
@@ -161,7 +183,7 @@ impl App {
                     Page::Shortcuts => {
                         egui::Grid::new("keys").num_columns(2).spacing([24.0, 6.0]).show(ui, |ui| {
                             for (k, what) in KEYS {
-                                ui.label(RichText::new(*k).strong());
+                                ui.label(RichText::new(os::keys(k)).strong());
                                 ui.label(*what);
                                 ui.end_row();
                             }
@@ -212,7 +234,7 @@ impl App {
                                 self.remove_ask = Some(l.id);
                             }
                             if ui.button("Open folder").clicked() {
-                                let _ = std::process::Command::new("explorer").arg(&l.path).spawn();
+                                os::open(&l.path);
                             }
                         }
                     });
@@ -278,31 +300,6 @@ impl App {
         }
     }
 
-    fn page_ai(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.label("A local model (Ollama) can write a short description and extra tags for each sound.");
-        ui.label(RichText::new("It runs once, during indexing, and never while you browse.").weak());
-        ui.add_space(6.0);
-        ui.checkbox(&mut self.set.use_ai, "Describe sounds with local AI after analysis");
-        let models = self.ai_models.lock().unwrap().clone();
-        if models.is_empty() {
-            ui.label(RichText::new("Ollama is not running or has no models.").color(WARN));
-        } else {
-            if !models.contains(&self.set.ai_model) {
-                self.set.ai_model = models[0].clone();
-            }
-            ui.label("Model");
-            for m in models {
-                ui.radio_value(&mut self.set.ai_model, m.clone(), m);
-            }
-        }
-        if ui.button("Look for models again").clicked() {
-            self.find_models(ctx);
-        }
-        ui.add_space(6.0);
-        let (done, all) = self.data.libs.iter().fold((0, 0), |a, l| (a.0 + l.enriched, a.1 + l.sounds));
-        ui.label(RichText::new(format!("{done} of {all} sounds described. Start it with “Index now”.")).weak());
-    }
-
     fn page_playback(&mut self, ui: &mut egui::Ui) {
         ui.checkbox(&mut self.set.autoplay, "Play a sound when it is selected");
         ui.checkbox(&mut self.set.stop_on_drag, "Stop playing when a file is dragged out");
@@ -310,6 +307,21 @@ impl App {
         ui.horizontal(|ui| {
             ui.label("Volume");
             ui.add(egui::Slider::new(&mut self.set.volume, 0.0..=1.0).show_value(false));
+        });
+        ui.add_space(10.0);
+        ui.label(RichText::new("Cut parts").strong());
+        ui.label("A part you drag out of the waveform is saved here. Your projects use these files, so keep them.");
+        let dir = self.clip_dir();
+        ui.label(RichText::new(dir.display().to_string()).small().weak());
+        ui.horizontal(|ui| {
+            if ui.button("Change…").clicked() {
+                if let Some(d) = rfd::FileDialog::new().set_directory(&dir).pick_folder() {
+                    self.set.clip_dir = d.display().to_string();
+                }
+            }
+            if ui.add_enabled(dir.is_dir(), egui::Button::new("Open folder")).clicked() {
+                os::open(&dir.to_string_lossy());
+            }
         });
     }
 
@@ -324,6 +336,7 @@ impl App {
             Upd::Checking => "Checking GitHub…".into(),
             Upd::Downloading(v) => format!("Downloading {v}…"),
             Upd::Ready(v) => format!("{v} is ready to install."),
+            Upd::Available(v) => format!("{v} is out. Sonem cannot replace itself in this folder{}", if cfg!(target_os = "macos") { "; move it to Applications." } else { "." }),
             Upd::Failed(e) => format!("Could not update: {e}"),
             Upd::Latest => "This is the newest version.".into(),
         };
@@ -331,6 +344,10 @@ impl App {
         if let Upd::Ready(_) = st {
             if ui.button("Restart and update").clicked() {
                 self.restart_into_update(ctx);
+            }
+        } else if let Upd::Available(_) = st {
+            if ui.button("Open the download page").clicked() {
+                os::open(sonem_core::update::PAGE);
             }
         } else if ui.button("Check now").clicked() {
             self.check_update(ctx);

@@ -2,10 +2,14 @@
 //! Sonem desktop app: stacked facet filters across every library,
 //! instant search, waveform preview and native drag-out to any app.
 
+mod aipage;
+mod clip;
+mod similar;
 mod control;
 mod dragimg;
 mod icons;
 mod menu;
+mod os;
 mod player;
 mod settings;
 mod soft;
@@ -36,6 +40,7 @@ fn main() -> eframe::Result<()> {
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Sonem")
+            .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/sonem-256.png")).unwrap_or_default())
             .with_inner_size([1400.0, 880.0])
             .with_min_inner_size([960.0, 600.0])
             .with_drag_and_drop(true),
@@ -156,7 +161,17 @@ struct App {
     db: Option<sonem_core::Db>,
     prog: Arc<index::Progress>,
     log: Arc<std::sync::Mutex<Vec<String>>>,
-    ai_models: Arc<std::sync::Mutex<Vec<String>>>,
+    ai: Arc<std::sync::Mutex<aipage::AiState>>,
+    ai_edit: aipage::AiEdit,
+    /// "Find similar" steps, the current one last.
+    sims: Vec<similar::Sim>,
+    /// The selected part of the sound in the player.
+    clip: Option<clip::Sel>,
+    clip_grip: Option<clip::Grip>,
+    /// The selection is being dragged out of the window.
+    clip_out: bool,
+    /// Mouse events from the control channel, one per frame.
+    mouse: std::collections::VecDeque<egui::Event>,
     last_refresh: Instant,
     pending_drag: Option<PathBuf>,
     tag_edit: String,
@@ -181,6 +196,8 @@ enum Upd {
     Checking,
     Downloading(String),
     Ready(String),
+    /// To be downloaded by hand: Sonem cannot replace its files where it is.
+    Available(String),
     Failed(String),
     Latest,
 }
@@ -210,6 +227,9 @@ impl App {
         std::thread::spawn(move || {
             let r = (|| -> anyhow::Result<Upd> {
                 let Some(rel) = update::check()? else { return Ok(Upd::Latest) };
+                if !update::can_install() {
+                    return Ok(Upd::Available(rel.version));
+                }
                 *st.lock().unwrap() = Upd::Downloading(rel.version.clone());
                 ctx.request_repaint();
                 update::stage(&rel, |_| {})?;
@@ -224,7 +244,7 @@ impl App {
         use sonem_core::update;
         match update::apply() {
             Ok(_) => {
-                let _ = update::relaunch("SonemApp.exe");
+                let _ = update::relaunch();
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             Err(e) => *self.upd.lock().unwrap() = Upd::Failed(format!("{e:#}")),
@@ -249,7 +269,7 @@ impl App {
             facets: Facets::default(),
             sort: Sort::Relevance,
             sent: None,
-            data: Resp { gen: 0, rows: vec![], total: 0, facets: vec![], libs: vec![], title: None, tree: vec![], roots: [0; 12] },
+            data: Resp::default(),
             sel: None,
             scroll_to: None,
             player,
@@ -265,7 +285,13 @@ impl App {
             db: sonem_core::Db::open_default().ok(),
             prog: Arc::new(index::Progress::default()),
             log,
-            ai_models: Default::default(),
+            ai: Default::default(),
+            ai_edit: Default::default(),
+            sims: vec![],
+            clip: None,
+            clip_grip: None,
+            clip_out: false,
+            mouse: Default::default(),
             last_refresh: Instant::now(),
             pending_drag: None,
             tag_edit: String::new(),
@@ -280,7 +306,7 @@ impl App {
             upd_checked: Instant::now(),
             restart_at: None,
         };
-        app.find_models(&cc.egui_ctx);
+        app.look_for_ai(&cc.egui_ctx, None);
         app.apply_on_top(&cc.egui_ctx);
         app.apply_theme(&cc.egui_ctx);
         if app.updates_on() {
@@ -295,16 +321,6 @@ impl App {
 
     fn updates_on(&self) -> bool {
         self.set.auto_update && std::env::var("SONEM_NO_UPDATE").is_err()
-    }
-
-    /// Asking Ollama can take seconds when it is not running: never on the UI thread.
-    fn find_models(&self, ctx: &egui::Context) {
-        let (m, ctx) = (self.ai_models.clone(), ctx.clone());
-        std::thread::spawn(move || {
-            let found = enrich::models(enrich::DEFAULT_URL).unwrap_or_default();
-            *m.lock().unwrap() = found;
-            ctx.request_repaint();
-        });
     }
 
     fn apply_theme(&self, ctx: &egui::Context) {
@@ -349,9 +365,7 @@ impl App {
         if self.selected().is_none() {
             self.select(0, false);
         }
-        if let Some(s) = self.selected().cloned() {
-            self.player.play(std::path::Path::new(&s.path), 0.0, s.duration.unwrap_or(0.0));
-        }
+        self.play_selected();
     }
 
     fn random(&mut self) {
@@ -371,13 +385,6 @@ impl App {
         }
     }
 
-    fn similar(&mut self, id: i64) {
-        self.gen += 1;
-        let _ = self.tx.send(Req::Similar { gen: self.gen, id });
-        // Keep the similar list until the search or filters change.
-        self.sent = Some((self.text.clone(), self.facets.clone(), sort_key(self.sort)));
-    }
-
     fn star(&mut self, on: bool) {
         if let Some(s) = self.sel.and_then(|i| self.data.rows.get_mut(i)).or(self.kept.as_mut()) {
             s.favorite = on;
@@ -387,16 +394,22 @@ impl App {
 
     fn reveal(&self) {
         if let Some(s) = self.selected() {
-            let _ = std::process::Command::new("explorer").arg(format!("/select,{}", s.path)).spawn();
+            os::reveal(&s.path);
         }
     }
 
-    /// Put the selected file itself on the clipboard, as Explorer does.
-    fn copy_file(&self) -> anyhow::Result<String> {
-        let s = self.selected().ok_or_else(|| anyhow::anyhow!("select a sound first"))?;
+    /// Put the selected file itself on the clipboard, as the file browser does.
+    fn copy_file(&mut self) -> anyhow::Result<String> {
+        let s = self.selected().cloned().ok_or_else(|| anyhow::anyhow!("select a sound first"))?;
         anyhow::ensure!(std::path::Path::new(&s.path).is_file(), "the file is not there: {}", s.path);
-        let _open = clipboard_win::Clipboard::new_attempts(10).map_err(|e| anyhow::anyhow!("clipboard is busy: {e}"))?;
-        clipboard_win::raw::empty().and_then(|_| clipboard_win::raw::set_file_list(&[s.path.as_str()])).map_err(|e| anyhow::anyhow!("{e}"))?;
+        if let Some((a, b)) = self.part() {
+            let (p, used) = self.part_file().map_err(|e| anyhow::anyhow!(e))?;
+            os::copy_file(&p.to_string_lossy())?;
+            used.store(true, Relaxed);
+            self.log.lock().unwrap().push(format!("copied {} to {} of {}", clip::clock(a), clip::clock(b), s.name));
+            return Ok(format!("copied file: {}", p.display()));
+        }
+        os::copy_file(&s.path)?;
         self.log.lock().unwrap().push(format!("copied {}", s.name));
         Ok(format!("copied file: {}", s.path))
     }
@@ -425,6 +438,7 @@ impl App {
         if !force && self.sent.as_ref() == Some(&key) {
             return;
         }
+        self.sims.clear();
         self.view.to_top |= self.sent.as_ref() != Some(&key);
         self.sent = Some(key);
         self.gen += 1;
@@ -450,6 +464,9 @@ impl App {
     }
 
     fn load_wave(&mut self, s: &Sound) {
+        if self.clip.as_ref().is_some_and(|c| c.id != s.id) {
+            (self.clip, self.clip_grip) = (None, None);
+        }
         if self.wave.as_ref().is_some_and(|w| w.id == s.id) {
             return;
         }
@@ -466,7 +483,8 @@ impl App {
         self.prog.stop.store(false, Relaxed);
         let prog = self.prog.clone();
         let log = self.log.clone();
-        let (use_ai, model) = (self.set.use_ai, self.set.ai_model.clone());
+        let use_ai = self.set.use_ai && self.settle_ai();
+        let ai = self.ai_job(usize::MAX);
         let ctx = ctx.clone();
         let tx = self.tx.clone();
         std::thread::spawn(move || {
@@ -476,15 +494,9 @@ impl App {
             if let Err(e) = r {
                 log.lock().unwrap().push(format!("index error: {e:#}"));
             }
-            if use_ai && !model.is_empty() && !prog.stopped() {
+            if use_ai && !prog.stopped() {
                 prog.running.store(true, Relaxed);
-                if let Ok(db) = sonem_core::Db::open(&path) {
-                    let l = log.clone();
-                    let r = enrich::run(&db, enrich::DEFAULT_URL, &model, usize::MAX, &prog, move |m| l.lock().unwrap().push(m));
-                    if let Err(e) = r {
-                        log.lock().unwrap().push(format!("AI error: {e:#}"));
-                    }
-                }
+                ai();
                 prog.running.store(false, Relaxed);
                 *prog.stage.lock().unwrap() = if prog.stopped() { "Paused".into() } else { "Up to date".into() };
             }
@@ -512,12 +524,13 @@ impl App {
         }
         if f.fav { fl.push("is:fav".into()); }
         o.push_str(&format!("sidebar filters: {}\n", if fl.is_empty() { "none".into() } else { fl.join(" ") }));
-        if let Some(t) = &self.data.title { o.push_str(&format!("view: {t}\n")); }
+        if let Some(t) = self.sims.last() { o.push_str(&format!("view: similar to #{} {} by {}; `back` returns\n", t.sound.id, t.sound.name, t.describe())); }
         o.push_str(&format!("results: {}\n", self.data.total));
         match self.selected() {
             Some(s) => o.push_str(&format!("selected: {}\n  path: {}\n", sonem_core::graph::row(s), s.path)),
             None => o.push_str("selected: none\n"),
         }
+        if let Some((a, b)) = self.part() { o.push_str(&format!("part: {a:.2} to {b:.2} s\n")); }
         o.push_str(&format!("playing: {}{}\n", self.player.playing(), self.player.position().map(|p| format!(" at {p:.1}s")).unwrap_or_default()));
         if let Some(m) = self.log.lock().unwrap().last() {
             o.push_str(&format!("last message: {m}\n"));
@@ -598,6 +611,37 @@ impl App {
                 }
                 if reply.is_none() { self.request(true); wait = true; }
             }
+            "clip" => {
+                let t: Vec<f64> = arg.split_whitespace().filter_map(|x| x.parse().ok()).filter(|x: &f64| x.is_finite()).collect();
+                if arg == "off" {
+                    self.clip = None;
+                } else if let (&[a, b], true) = (&t[..], self.selected().is_some()) {
+                    self.select_part(a, b);
+                    reply = Some(match self.part_file() {
+                        Ok((p, used)) => { used.store(true, Relaxed); p.display().to_string() }
+                        Err(e) => { self.clip = None; format!("error: {e}") }
+                    });
+                } else {
+                    reply = Some("error: select a sound, then clip <from> <to> in seconds, or clip off".into());
+                }
+            }
+            // A mouse for scripts and tests that never moves the real one: positions in window points.
+            "mouse" => {
+                let n: Vec<f32> = arg.split_whitespace().skip(1).filter_map(|x| x.parse().ok()).collect();
+                let at = |i: usize| egui::pos2(n[i], n[i + 1]);
+                let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+                match (arg.split(' ').next(), n.len()) {
+                    (Some("move"), 2) => self.mouse.push_back(egui::Event::PointerMoved(at(0))),
+                    (Some("click"), 2) => self.mouse.extend([egui::Event::PointerMoved(at(0)), button(at(0), true), button(at(0), false)]),
+                    (Some("drag"), 4) => {
+                        self.mouse.extend([egui::Event::PointerMoved(at(0)), button(at(0), true)]);
+                        self.mouse.extend((1..=8).map(|i| egui::Event::PointerMoved(at(0) + (at(2) - at(0)) * (i as f32 / 8.0))));
+                        self.mouse.push_back(button(at(2), false));
+                    }
+                    _ => reply = Some("error: mouse move|click <x> <y>, or drag <x> <y> <x2> <y2>".into()),
+                }
+                if reply.is_none() { reply = Some("ok".into()); }
+            }
             "copy" => reply = Some(self.copy_file().unwrap_or_else(|e| format!("error: {e:#}"))),
             "settings" => {
                 let a = arg.to_lowercase();
@@ -620,15 +664,34 @@ impl App {
             "pause" => { if self.player.playing() { self.player.toggle(); } }
             "loop" => self.set_loop(arg != "off"),
             "similar" => {
-                let id = id_arg.or(self.selected().map(|s| s.id));
-                match id {
-                    Some(id) => {
+                // similar [id] [tone,tempo,…]
+                let mut id = None;
+                let mut on = [false; 5];
+                let mut bad = None;
+                for w in arg.split([' ', ',']).filter(|w| !w.is_empty()) {
+                    if let Ok(n) = w.trim_start_matches('#').parse::<i64>() { id = Some(n); }
+                    else if let Some(i) = similar::PARTS.iter().position(|p| p.1 == w.to_lowercase()) { on[i] = true; }
+                    else if w != "all" { bad = Some(w.to_string()); }
+                }
+                let id = id.or(self.sims.last().map(|s| s.sound.id)).or(self.selected().map(|s| s.id));
+                match (bad, id) {
+                    (Some(w), _) => reply = Some(format!("error: unknown '{w}'; use tone, tune, tempo, length, loudness or all")),
+                    (_, None) => reply = Some("error: select a sound or give an id".into()),
+                    (_, Some(id)) => {
                         self.similar(id);
-                        wait = true;
+                        if let Some(s) = self.sims.last_mut().filter(|s| s.sound.id == id) {
+                            let has = s.values();
+                            for i in 0..5 { s.on[i] = on[i] && has[i].is_some(); }
+                            self.send_similar();
+                            wait = true;
+                        } else {
+                            reply = Some(format!("error: no sound {id}"));
+                        }
                     }
-                    None => reply = Some("error: select a sound or give an id".into()),
                 }
             }
+            "back" => { if self.sims.is_empty() { reply = Some("error: nothing to go back to".into()); } else { self.back(); wait = true; } }
+            "ai" => reply = Some(self.ai_cmd(ctx, &arg)),
             "fav" => self.star(arg != "off"),
             "reveal" => self.reveal(),
             "index" => {
@@ -642,6 +705,7 @@ impl App {
                 match st {
                     Upd::Ready(v) if arg == "now" => { reply = Some(format!("installing {v} and restarting")); self.restart_at = Some(Instant::now() + Duration::from_millis(500)); }
                     Upd::Ready(v) => reply = Some(format!("update {v} downloaded; `sonem app update now` installs and restarts")),
+                    Upd::Available(v) => reply = Some(format!("{v} is out: {}", sonem_core::update::PAGE)),
                     _ => { self.check_update(ctx); reply = Some("checking GitHub for updates".into()); }
                 }
             }
@@ -751,6 +815,14 @@ fn domain_label(d: &str) -> &str {
 }
 
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if let Some(e) = self.mouse.pop_front() {
+            raw.events.retain(|e| !matches!(e, egui::Event::PointerMoved(_) | egui::Event::PointerGone | egui::Event::MouseMoved(_)));
+            raw.events.push(e);
+            ctx.request_repaint();
+        }
+    }
+
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         // A downloaded update is installed when Sonem closes; next launch runs it.
         if matches!(*self.upd.lock().unwrap(), Upd::Ready(_)) {
@@ -765,7 +837,7 @@ impl eframe::App for App {
                 self.kept = self.selected().cloned();
                 let keep = self.kept.as_ref().map(|s| s.id);
                 let mut r = r;
-                if r.title.is_some() {
+                if r.similar.is_some() {
                     // A list of similar sounds keeps the browse panel as it was.
                     r.facets = std::mem::take(&mut self.data.facets);
                     r.tree = std::mem::take(&mut self.data.tree);
@@ -821,7 +893,7 @@ impl eframe::App for App {
             ctx.request_repaint_after(Duration::from_millis(500));
             // New files appear while scanning/analysing.
             // Not while a list of similar sounds is shown, nor before the last answer came.
-            if self.last_refresh.elapsed() > Duration::from_secs(4) && self.data.title.is_none() && self.data.gen == self.gen {
+            if self.last_refresh.elapsed() > Duration::from_secs(4) && self.sims.is_empty() && self.data.gen == self.gen {
                 self.last_refresh = Instant::now();
                 self.request(true);
             }
@@ -855,13 +927,36 @@ impl eframe::App for App {
         // ---- native drag-out (after layout; blocks until drop) ----------------------------------
         self.settings_window(ctx);
         self.after_frame(ctx);
-        if let Some(path) = self.pending_drag.take() {
+        self.hold_in_part();
+        let mut going: Option<(PathBuf, Option<Arc<std::sync::atomic::AtomicBool>>)> = self.pending_drag.take().map(|p| (p, None));
+        if std::mem::take(&mut self.clip_out) {
+            match self.part_file() {
+                Ok((p, used)) => going = Some((p, Some(used))),
+                Err(e) => self.log.lock().unwrap().push(e),
+            }
+        }
+        if let Some((path, used)) = going {
             if self.set.stop_on_drag {
                 self.player.stop();
             }
-            let peaks = self.wave.as_ref().map(|w| w.peaks.clone()).unwrap_or_default();
-            let img = drag::Image::Raw(dragimg::chip(&peaks));
-            let _ = drag::start_drag(frame, drag::DragItem::Files(vec![path]), img, |_r, _p| {}, drag::Options { skip_animatation_on_cancel_or_failure: true, ..Default::default() });
+            let mut peaks = self.wave.as_ref().map(|w| w.peaks.clone()).unwrap_or_default();
+            if let (Some(_), Some((a, b)), Some(d)) = (&used, self.part(), self.selected().and_then(|s| s.duration)) {
+                let at = |t: f64| ((t / d * peaks.len() as f64) as usize).min(peaks.len());
+                peaks = peaks[at(a)..at(b).max(at(a))].to_vec();
+            }
+            let sent = if std::env::var_os("SONEM_FAKE_DRAG").is_some() {
+                // Tests: without a pressed button Windows would drop the file wherever the real mouse is.
+                self.log.lock().unwrap().push(format!("dragged {}", path.display()));
+                Ok(true)
+            } else {
+                os::drag_out(frame, path, dragimg::chip(&peaks))
+            };
+            match sent {
+                Ok(dropped) => {
+                    if let Some(u) = used.filter(|_| dropped) { u.store(true, Relaxed) }
+                }
+                Err(e) => self.log.lock().unwrap().push(e),
+            }
             // The OS drag loop swallowed the button release; reset pointer state.
             ctx.input_mut(|i| i.pointer = Default::default());
         }

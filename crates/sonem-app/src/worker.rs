@@ -12,20 +12,22 @@ use std::sync::{
 
 pub enum Req {
     Search { gen: u64, filter: Filter, sort: Sort, limit: usize },
-    Similar { gen: u64, id: i64 },
+    Similar { gen: u64, id: i64, aspects: Aspects },
     Fav(i64, bool),
     Tags(i64, Vec<String>, Vec<String>),
     RemoveLibrary(i64),
     ReloadIndex,
 }
 
+#[derive(Default)]
 pub struct Resp {
     pub gen: u64,
     pub rows: Vec<Sound>,
     pub total: i64,
     pub facets: Vec<(&'static str, Vec<(String, i64)>)>,
     pub libs: Vec<Library>,
-    pub title: Option<String>,
+    /// Set for a list of similar sounds, with how alike each row is (0..1).
+    pub similar: Option<Vec<f32>>,
     pub tree: Vec<query::FolderNode>,
     /// Sounds per root note, C first.
     pub roots: [i64; 12],
@@ -52,7 +54,7 @@ pub fn spawn(ctx: eframe::egui::Context, log: Log) -> (Sender<Req>, Receiver<Res
             // Only the newest search matters.
             while let Ok(next) = rx.try_recv() {
                 match (&req, &next) {
-                    (Req::Search { .. }, Req::Search { .. }) | (Req::Similar { .. }, Req::Search { .. }) => req = next,
+                    (Req::Search { .. }, Req::Search { .. }) | (Req::Similar { .. }, Req::Search { .. }) | (Req::Similar { .. }, Req::Similar { .. }) => req = next,
                     _ => {
                         safe(&db, &mut index, req, &otx, &log);
                         req = next;
@@ -82,7 +84,7 @@ fn safe(db: &Db, index: &mut Option<Index>, req: Req, out: &Sender<Resp>, log: &
     log.lock().unwrap_or_else(|e| e.into_inner()).push(msg);
     if let Some(gen) = gen {
         let libs = db.libraries().unwrap_or_default();
-        let _ = out.send(Resp { gen, rows: vec![], total: 0, facets: vec![], libs, title: None, tree: vec![], roots: [0; 12] });
+        let _ = out.send(Resp { gen, libs, ..Default::default() });
     }
 }
 
@@ -99,28 +101,29 @@ fn handle(db: &Db, index: &mut Option<Index>, req: Req, out: &Sender<Resp>) -> a
             let minor = filter.key.as_deref().and_then(|k| if k.contains("minor") { Some(true) } else if k.contains("major") { Some(false) } else { None });
             let roots = query::roots(db, &filter, minor).unwrap_or_default();
             let tree = query::folder_tree(db, &filter).unwrap_or_default();
-            let _ = out.send(Resp { gen, rows, total, facets, libs, title: None, tree, roots });
+            let _ = out.send(Resp { gen, rows, total, facets, libs, similar: None, tree, roots });
         }
-        Req::Similar { gen, id } => {
+        Req::Similar { gen, id, aspects } => {
             if index.is_none() {
                 *index = Index::load(db).ok();
             }
-            let mut rows = vec![];
+            let (mut rows, mut like) = (vec![], vec![]);
             if let Some(ix) = index {
-                if let Ok(sims) = ix.similar(id, 200, Aspects::default(), false) {
+                if let Ok(sims) = ix.similar(id, 200, aspects, false) {
                     if let Ok(Some(s)) = db.sound(id) {
                         rows.push(s);
+                        like.push(1.0);
                     }
-                    for (sid, _) in sims {
+                    for (sid, l) in sims {
                         if let Ok(Some(s)) = db.sound(sid) {
                             rows.push(s);
+                            like.push(l);
                         }
                     }
                 }
             }
-            let name = rows.first().map(|s| s.name.clone()).unwrap_or_default();
-            let total = rows.len() as i64;
-            let _ = out.send(Resp { gen, rows, total, facets: vec![], libs: db.libraries().unwrap_or_default(), title: Some(format!("Similar to {name}")), tree: vec![], roots: [0; 12] });
+            let total = rows.len().saturating_sub(1) as i64;
+            let _ = out.send(Resp { gen, rows, total, libs: db.libraries().unwrap_or_default(), similar: Some(like), ..Default::default() });
         }
         Req::Fav(id, on) => {
             db.set_favorite(id, on)?;

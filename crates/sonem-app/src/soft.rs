@@ -116,6 +116,12 @@ pub fn icon(ui: &Ui, center: Pos2, size: f32, name: &'static str, color: Color32
         .paint_at(ui, Rect::from_center_size(center, Vec2::splat(size)));
 }
 
+/// The app's logo, in its own colours.
+pub fn logo(ui: &Ui, center: Pos2, size: f32) {
+    egui::Image::from_bytes("bytes://logo.svg", include_bytes!("../../../assets/sonem-small.svg"))
+        .paint_at(ui, Rect::from_center_size(center, Vec2::splat(size)));
+}
+
 pub fn text(p: &Painter, pos: Pos2, align: Align2, s: impl ToString, font: FontId, color: Color32) -> Rect {
     p.text(pos, align, s, font, color)
 }
@@ -172,12 +178,53 @@ pub fn pill(ui: &Ui, id: impl std::hash::Hash, rect: Rect, name: &'static str, l
     resp
 }
 
+/// The small "Similar" button on a clip.
+#[derive(Clone, Copy, PartialEq)]
+pub enum SimKind {
+    /// Nothing is compared yet: a filled button.
+    Offer,
+    /// The clip everything is compared with: a switch that is on.
+    Source,
+    /// A result, with how alike it is (0..1): the circles overlap that much.
+    Match(f32),
+}
+
+pub fn sim_button(ui: &Ui, id: impl std::hash::Hash, rect: Rect, kind: SimKind) -> Response {
+    if kind == SimKind::Offer {
+        return pill(ui, id, rect, "sim", "Similar", 13.0);
+    }
+    let resp = ui.interact(rect, ui.id().with(id), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let p = pal(ui.ctx());
+    let round = Rounding::same(rect.height() / 2.0);
+    let c = rect.center();
+    if kind == SimKind::Source {
+        // The dot slides from the left end, where the icon was, to the right.
+        let t = ui.ctx().animate_bool_with_time_and_easing(resp.id.with("on"), true, 0.25, egui::emath::easing::cubic_out);
+        ui.painter().rect(rect, round, p.blue.gamma_multiply(if resp.hovered() { 0.32 } else { 0.2 }), Stroke::new(1.5_f32, p.blue));
+        let d = rect.height() / 2.0;
+        let dot = pos2(rect.left() + d + (rect.width() - 2.0 * d) * t, c.y);
+        ui.painter().circle_filled(dot, d - 4.5, p.blue);
+        icon(ui, dot, d * 1.05, "sim", Color32::WHITE);
+        text(ui.painter(), pos2(rect.left() + 12.0, c.y), Align2::LEFT_CENTER, "Source", bold(12.5), p.blue.gamma_multiply(t));
+        return resp;
+    }
+    let SimKind::Match(l) = kind else { unreachable!() };
+    surface(ui.painter(), rect, rect.height() / 2.0, if resp.is_pointer_button_down_on() { Kind::Well } else { Kind::Raised }, p.bg);
+    let r = 5.0;
+    let gap = (1.0 - l.clamp(0.0, 1.0)).sqrt() * r * 1.9;
+    let x = rect.left() + 20.0;
+    ui.painter().circle_filled(pos2(x - gap / 2.0, c.y), r, p.blue.gamma_multiply(0.55));
+    ui.painter().circle_stroke(pos2(x + gap / 2.0, c.y), r, Stroke::new(1.8_f32, p.blue));
+    text(ui.painter(), pos2(rect.left() + 34.0, c.y), Align2::LEFT_CENTER, "Similar", bold(12.5), if resp.hovered() { p.blue } else { p.text });
+    resp
+}
+
 /// Values this close to a knob's rest position count as "Any".
 pub const REST: f32 = 0.06;
 
 /// Turn by dragging or scrolling; double-click returns to "Any" (0).
 /// `from` is the lowest value: 0 rests at the left stop, -1 rests upright.
-pub fn knob(ui: &Ui, name: &str, center: Pos2, v: &mut f32, from: f32, label: &str, color: Color32) {
+pub fn knob(ui: &Ui, name: &str, center: Pos2, v: &mut f32, from: f32, label: &str, color: Color32, about: &str) {
     const D: f32 = 58.0;
     let p = pal(ui.ctx());
     let rect = Rect::from_center_size(center, Vec2::splat(D));
@@ -210,7 +257,7 @@ pub fn knob(ui: &Ui, name: &str, center: Pos2, v: &mut f32, from: f32, label: &s
     ui.painter().add(Shape::line(vec![at(a, D / 2.0 - 21.0), at(a, D / 2.0 - 8.0)], Stroke::new(4.0_f32, if on { color } else { color.gamma_multiply(0.75) })));
     text(ui.painter(), center + vec2(0.0, 44.0), Align2::CENTER_CENTER, label, bold(13.0), if on { p.text } else { p.muted });
     text(ui.painter(), center + vec2(0.0, 60.0), Align2::CENTER_CENTER, name, font(12.0), p.muted);
-    resp.on_hover_text_at_pointer("Drag up or down. Double-click for any.").on_hover_cursor(egui::CursorIcon::ResizeVertical);
+    resp.on_hover_text(format!("{about}\nDrag up or down, or scroll. Double-click for any.")).on_hover_cursor(egui::CursorIcon::ResizeVertical);
 }
 
 pub const PIANO_H: f32 = 92.0;
@@ -228,7 +275,7 @@ pub fn piano(ui: &Ui, min: Pos2, w: f32, counts: &[i64; 12], on: &mut std::colle
             on.insert(n);
         }
         let hover = resp.hovered();
-        resp.on_hover_text(format!("{}: {} sounds. Click more keys to add them.", NAMES[n], counts[n]));
+        resp.on_hover_text(format!("Only sounds in {} ({} of them). Click more keys to add them.", NAMES[n], counts[n]));
         (on.contains(&n), hover)
     };
     for (i, n) in white.into_iter().enumerate() {

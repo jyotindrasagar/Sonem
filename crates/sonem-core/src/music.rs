@@ -110,6 +110,20 @@ pub fn detect_key(chroma: &[f64; 12]) -> Option<(usize, bool, f64)> {
     Some((pc, minor, conf))
 }
 
+/// A key worth showing as a guess when `detect_key` was not trusted: the notes
+/// fit one key well and clearly better than the next. About half are exact.
+pub fn guess_key(chroma: &[f64; 12]) -> Option<String> {
+    if chroma.iter().any(|c| !c.is_finite()) {
+        return None;
+    }
+    let mut s: Vec<(f64, usize, bool)> = (0..12).flat_map(|pc| [(corr(chroma, &MAJOR, pc), pc, false), (corr(chroma, &MINOR, pc), pc, true)]).collect();
+    s.sort_by(|a, b| b.0.total_cmp(&a.0));
+    (s[0].0 >= 0.7 && s[0].0 - s[1].0 >= 0.06).then(|| key_label(s[0].1, s[0].2))
+}
+
+/// `key_conf` of a guessed key. Measured ones are above 0.35, named ones 1.
+pub const GUESS: f64 = 0.2;
+
 /// Musical hints found in a file name or folder: BPM and key.
 #[derive(Debug, Default, Clone)]
 pub struct NameHints {
